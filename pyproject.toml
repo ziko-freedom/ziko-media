@@ -1,0 +1,32 @@
+[project]
+name = "ziko-media"
+version = "1.0.0"
+description = "ZIKO Media: file hosting and download links for Telegram bots (master + child bots)"
+requires-python = ">=3.12"
+dependencies = ["aiogram==3.34.0", "aiosqlite==0.22.1", "cryptography>=46.0.7,<51"]
+
+[project.scripts]
+ziko-media = "zikomedia.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["zikomedia*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B", "S"]
+ignore = ["S101", "S105", "S106", "S108", "S603", "S606", "S607", "S310"]
+
+[tool.ruff.lint.per-file-ignores]
+# store.py interpolates only module constants (column lists, fixed WHERE fragments, whitelisted
+# ORDER BY and setting names); every user value is a bound "?" parameter.
+"zikomedia/store.py" = ["S608"]

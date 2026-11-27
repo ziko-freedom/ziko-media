@@ -1,0 +1,55 @@
+"""ZIKO Media configuration from the environment."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from zikomedia.config import FilesConfig, FilesConfigError, load_or_create_secret
+
+
+def test_disabled_by_default(tmp_path: Path) -> None:
+    config = FilesConfig.from_env({}, data_dir=tmp_path)
+    assert not config.enabled and config.db_path == tmp_path / "files.sqlite3"
+    assert config.max_file_mb == 20 and config.bind_host == "127.0.0.1"
+
+
+def test_public_host_requires_https(tmp_path: Path) -> None:
+    env = {"ZM_ENABLED": "1", "ZM_PUBLIC_URL": "http://files.example.com"}
+    with pytest.raises(FilesConfigError):
+        FilesConfig.from_env(env, data_dir=tmp_path)
+    env["ZM_PUBLIC_URL"] = "https://files.example.com/"
+    config = FilesConfig.from_env(env, data_dir=tmp_path)
+    assert config.public_url == "https://files.example.com" and config.telegram_url_buttons
+    assert config.secure_cookies
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("ZM_BIND", "nonsense"), ("ZM_BIND", "127.0.0.1:99999"), ("ZM_MAX_MB", "0"),
+    ("ZM_BACKEND", "s3"), ("ZM_DEFAULT_EXPIRY_DAYS", "9999"),
+    ("ZM_PUBLIC_URL", "ftp://x"),
+])
+def test_invalid_values_are_rejected(tmp_path: Path, name: str, value: str) -> None:
+    with pytest.raises(FilesConfigError):
+        FilesConfig.from_env({name: value}, data_dir=tmp_path)
+
+
+def test_secret_key_is_created_once_with_strict_mode(tmp_path: Path) -> None:
+    path = tmp_path / "files-secret.key"
+    first = load_or_create_secret(path)
+    assert len(first) == 32 and load_or_create_secret(path) == first
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+
+def test_cli_status_reads_the_database_read_only(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import sqlite3
+
+    from zikomedia import status as cli
+    from zikomedia.migrations import MIGRATIONS
+    db = sqlite3.connect(tmp_path / "files.sqlite3")
+    db.executescript(MIGRATIONS[0][1] + "\nPRAGMA user_version=1;")
+    db.close()
+    assert cli.cmd_status({"ZM_ENABLED": "1"}, tmp_path) == 0
+    out = capsys.readouterr().out
+    assert "schema            v1" in out and "files             0" in out
+    assert cli.cmd_status({"ZM_MAX_MB": "0"}, tmp_path) == 1

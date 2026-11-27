@@ -1,0 +1,263 @@
+"""Telegram side of ZIKO Media: upload -> link, /files, /panel.
+
+Placement: this router is included BEFORE the existing admin router of a bot. Every handler is
+guarded by filters, so a message it does not serve (text, stickers, users without upload rights,
+anything sent while an FSM flow is active) falls through to the existing routers unchanged.
+Business messages are separate update types and never reach this router: auto-reply is unaffected.
+"""
+from __future__ import annotations
+
+import html
+import logging
+from typing import Any
+
+from aiogram import F, Router
+from aiogram.enums import ChatType, ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.filters import BaseFilter, Command, StateFilter
+from aiogram.filters.callback_data import CallbackData
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from zikomedia.ingest import IngestError, extract
+from zikomedia.ratelimit import SlidingWindow
+from zikomedia.store import FileRecord
+
+logger = logging.getLogger("zikomedia.bot")
+
+MEDIA = F.document | F.video | F.audio | F.voice | F.animation | F.video_note | F.photo
+
+ERRORS = {
+    "too_large": "❌ حجم فایل بیشتر از حد مجاز است (حداکثر {limit_mb} مگابایت).",
+    "quota": "❌ فضای ذخیره‌سازی این ربات پر شده است (سقف {quota_mb} مگابایت). چند فایل قدیمی را حذف کنید.",
+    "suspended": "⛔️ سرویس فایل این ربات موقتاً غیرفعال است.",
+    "telegram": "⚠️ دریافت فایل از تلگرام انجام نشد. چند لحظه بعد دوباره بفرستید.",
+    "storage": "⚠️ ذخیره‌ی فایل انجام نشد. لطفاً دوباره تلاش کنید.",
+    "empty": "❌ فایل خالی است.",
+    "unsupported": "❌ این نوع پیام پشتیبانی نمی‌شود. سند، ویدیو، صدا، عکس یا GIF بفرستید.",
+    "banned": "⛔️ دسترسی شما به سرویس فایل این ربات مسدود شده است.",
+    "rate": "⏳ تعداد ارسال‌ها زیاد است. یک دقیقه صبر کنید.",
+}
+
+
+class FilesCB(CallbackData, prefix="zf"):
+    action: str  # new | ask | del | keep
+    file_id: int = 0
+
+
+def human_size(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size} B"
+
+
+class _Allowed(BaseFilter):
+    """Upload rights in this bot. Not allowed (or feature off) -> the update continues to the next router."""
+
+    def __init__(self, provider: Any, tenant_id: int, owner_ids: frozenset[int], *, owners_only: bool) -> None:
+        self.provider = provider
+        self.tenant_id = tenant_id
+        self.owner_ids = owner_ids
+        self.owners_only = owners_only
+
+    async def __call__(self, event: Message | CallbackQuery) -> bool:
+        user = event.from_user
+        service = self.provider()
+        if service is None or user is None or user.is_bot:
+            return False
+        settings = await service.for_tenant(self.tenant_id).settings()
+        if not settings.enabled:
+            return False
+        if user.id in self.owner_ids:
+            return True
+        return not self.owners_only and settings.upload_policy == "everyone"
+
+
+def result_text(service: Any, file: FileRecord, token: str, *, deleted_original: bool, brand: str) -> str:
+    expiry = file.expires_at.replace("T", " ").removesuffix("Z") + " UTC" if file.expires_at else "بدون انقضا"
+    url = service.link_url(token)
+    lines = [
+        f"✅ فایل ذخیره شد{(' — ' + html.escape(brand)) if brand else ''}",
+        "",
+        f"📄 <b>{html.escape(file.name)}</b>",
+        f"📦 حجم: {human_size(file.size)}",
+        f"🗂 نوع: <code>{html.escape(file.mime)}</code>",
+        f"⏳ انقضا: {expiry}",
+        "",
+        "🔗 لینک دانلود:",
+        f"<code>{html.escape(url)}</code>",
+    ]
+    if deleted_original:
+        lines += ["", "🧹 پیام اصلی از گفتگو حذف شد؛ فایل همچنان در دسترس است."]
+    return "\n".join(lines)
+
+
+def result_keyboard(service: Any, file_id: int, token: str) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if service.config.telegram_url_buttons:
+        rows.append([InlineKeyboardButton(text="⬇️ دانلود", url=service.link_url(token))])
+    rows.append([
+        InlineKeyboardButton(text="🔁 لینک جدید", callback_data=FilesCB(action="new", file_id=file_id).pack()),
+        InlineKeyboardButton(text="🗑 حذف فایل", callback_data=FilesCB(action="ask", file_id=file_id).pack()),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def create_files_router(provider: Any, *, tenant_id: int, owner_ids: frozenset[int]) -> Router:
+    """``provider()`` returns the running FilesService, or None while the feature is off."""
+    router = Router(name=f"files-{tenant_id}")
+    router.message.filter(F.chat.type == ChatType.PRIVATE)
+    uploader = _Allowed(provider, tenant_id, owner_ids, owners_only=False)
+    owner = _Allowed(provider, tenant_id, owner_ids, owners_only=True)
+    limiter = SlidingWindow(20)
+
+    class _Live:
+        """Attribute access to the service that is running right now."""
+
+        def __getattr__(self, name: str) -> Any:
+            current = provider()
+            if current is None:
+                raise IngestError("suspended")
+            return getattr(current, name)
+
+    service = _Live()
+
+    def files() -> Any:
+        return service.for_tenant(tenant_id)
+
+    async def may_manage(user_id: int, file_id: int) -> FileRecord | None:
+        record = await files().get_file(file_id)
+        if record is None:
+            return None
+        if user_id in owner_ids or record.uploader_id == user_id:
+            return record
+        return None
+
+    @router.message(StateFilter(None), MEDIA, uploader)
+    async def on_file(message: Message, bot: Any) -> None:
+        user_id = message.from_user.id  # type: ignore[union-attr]
+        incoming = extract(message)
+        if incoming is None:
+            await message.reply(ERRORS["unsupported"])
+            return
+        store = files()
+        if not await store.touch_user(user_id):
+            await message.reply(ERRORS["banned"])
+            return
+        limiter.limit = service.config.uploads_per_minute
+        if not limiter.allow(user_id):
+            await message.reply(ERRORS["rate"])
+            return
+        status = await message.reply("⏳ در حال دریافت و ذخیره‌ی فایل…")
+        try:
+            result = await service.ingestor.ingest(bot, store, incoming, uploader_id=user_id)
+        except IngestError as exc:
+            await _edit(bot, status, ERRORS.get(exc.code, ERRORS["storage"]).format(**exc.info))
+            return
+        except Exception:
+            logger.exception("File ingestion failed tenant=%s", tenant_id)
+            await _edit(bot, status, ERRORS["storage"])
+            return
+        await store.touch_user(user_id, uploaded=True)
+        settings = await store.settings()
+        deleted = False
+        if settings.delete_original:
+            try:
+                deleted = bool(await message.delete())
+            except (TelegramBadRequest, TelegramForbiddenError):
+                deleted = False  # older than 48 h or not permitted: the file is stored anyway
+        await _edit(bot, status, result_text(service, result.file, result.token, deleted_original=deleted,
+                                        brand=settings.brand_name),
+                    result_keyboard(service, result.file.id, result.token))
+
+    @router.message(Command("files"), uploader)
+    async def list_files(message: Message) -> None:
+        user_id = message.from_user.id  # type: ignore[union-attr]
+        records, total = await files().list_files(
+            uploader_id=None if user_id in owner_ids else user_id, limit=10)
+        if not records:
+            await message.answer("📭 هنوز فایلی ذخیره نشده است. یک فایل بفرستید تا لینک بگیرید.")
+            return
+        lines = [f"🗂 آخرین فایل‌ها ({len(records)} از {total}):", ""]
+        rows = []
+        for r in records:
+            lines.append(f"#{r.id} · {html.escape(r.name[:60])} · {human_size(r.size)} · ⬇️ {r.downloads}")
+            rows.append([
+                InlineKeyboardButton(text=f"🔁 لینک #{r.id}", callback_data=FilesCB(action="new", file_id=r.id).pack()),
+                InlineKeyboardButton(text=f"🗑 #{r.id}", callback_data=FilesCB(action="ask", file_id=r.id).pack()),
+            ])
+        lines += ["", "مدیریت کامل (جست‌وجو، رمز، محدودیت دانلود): /panel"]
+        await message.answer("\n".join(lines), parse_mode=ParseMode.HTML,
+                             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+    @router.message(Command("panel"), owner)
+    async def panel(message: Message) -> None:
+        user_id = message.from_user.id  # type: ignore[union-attr]
+        url = await service.issue_login_url(user_id=user_id, tenant_id=tenant_id)
+        markup = None
+        if service.config.telegram_url_buttons:
+            markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🖥 ورود به پنل", url=url)]])
+        await message.answer(
+            "🖥 لینک ورود به پنل مدیریت فایل‌ها (یک‌بار مصرف، ۱۰ دقیقه اعتبار):\n"
+            f"<code>{html.escape(url)}</code>\n\nاین لینک را برای کسی نفرستید.",
+            parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True)
+
+    @router.callback_query(FilesCB.filter(), uploader)
+    async def on_callback(callback: CallbackQuery, callback_data: FilesCB, bot: Any) -> None:
+        user_id = callback.from_user.id
+        record = await may_manage(user_id, callback_data.file_id)
+        if record is None:
+            await _answer(callback, "این فایل وجود ندارد یا حذف شده است.", alert=True)
+            return
+        message = callback.message if isinstance(callback.message, Message) else None
+        if callback_data.action == "new":
+            _link, token = await files().create_link(record.id, created_by=user_id)
+            await _answer(callback, "لینک جدید ساخته شد.")
+            if message is not None:
+                await message.answer(f"🔗 لینک جدید برای <b>{html.escape(record.name)}</b>:\n"
+                                     f"<code>{html.escape(service.link_url(token))}</code>",
+                                     parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        elif callback_data.action == "ask":
+            await _answer(callback)
+            if message is not None:
+                await message.answer(
+                    f"🗑 فایل <b>{html.escape(record.name)}</b> و همه‌ی لینک‌هایش حذف شود؟",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text="✅ بله، حذف کن",
+                                             callback_data=FilesCB(action="del", file_id=record.id).pack()),
+                        InlineKeyboardButton(text="✖️ انصراف",
+                                             callback_data=FilesCB(action="keep", file_id=record.id).pack()),
+                    ]]))
+        elif callback_data.action == "del":
+            await service.delete_files(files(), [record.id], actor=f"user:{user_id}")
+            await _answer(callback, "فایل حذف شد.")
+            if message is not None:
+                await _edit(bot, message, f"🗑 فایل #{record.id} حذف شد و لینک‌هایش دیگر کار نمی‌کنند.")
+        else:
+            await _answer(callback, "لغو شد.")
+            if message is not None:
+                await _edit(bot, message, "✖️ حذف لغو شد.")
+
+    return router
+
+
+async def _edit(bot: Any, message: Message, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
+    """Edits a message through ``bot`` (works for messages this bot just sent, too)."""
+    try:
+        await bot.edit_message_text(text=text, chat_id=message.chat.id, message_id=message.message_id,
+                                    parse_mode=ParseMode.HTML, reply_markup=markup,
+                                    disable_web_page_preview=True)
+    except TelegramBadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            await bot.send_message(chat_id=message.chat.id, text=text, parse_mode=ParseMode.HTML,
+                                   reply_markup=markup, disable_web_page_preview=True)
+
+
+async def _answer(callback: CallbackQuery, text: str | None = None, *, alert: bool = False) -> None:
+    try:
+        await callback.answer(text, show_alert=alert)
+    except TelegramBadRequest:
+        pass
