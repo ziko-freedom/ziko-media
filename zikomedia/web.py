@@ -145,9 +145,17 @@ class FilesWeb:
         self.resume: dict[tuple[int, str], float] = {}
 
     # ------------------------------------------------------------------ helpers
+    def from_proxy(self, remote: str) -> bool:
+        import ipaddress
+        try:
+            address = ipaddress.ip_address(remote)
+        except ValueError:
+            return False
+        return any(address in ipaddress.ip_network(net) for net in self.svc.config.trusted_proxies)
+
     def client(self, request: web.Request) -> str:
         remote = request.remote or ""
-        if self.svc.config.trust_proxy and remote in {"127.0.0.1", "::1"}:
+        if self.svc.config.trust_proxy and self.from_proxy(remote):
             forwarded = request.headers.get("X-Forwarded-For", "")
             if forwarded:
                 return forwarded.split(",")[-1].strip()[:64]

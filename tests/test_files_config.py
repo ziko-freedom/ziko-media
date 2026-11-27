@@ -53,3 +53,10 @@ def test_cli_status_reads_the_database_read_only(tmp_path: Path, capsys: pytest.
     out = capsys.readouterr().out
     assert "schema            v1" in out and "files             0" in out
     assert cli.cmd_status({"ZM_MAX_MB": "0"}, tmp_path) == 1
+
+
+def test_trusted_proxies(tmp_path: Path) -> None:
+    config = FilesConfig.from_env({"ZM_TRUSTED_PROXIES": "10.250.250.0/24, 127.0.0.1"}, data_dir=tmp_path)
+    assert config.trusted_proxies == ("10.250.250.0/24", "127.0.0.1/32")
+    with pytest.raises(FilesConfigError):
+        FilesConfig.from_env({"ZM_TRUSTED_PROXIES": "not-a-net"}, data_dir=tmp_path)

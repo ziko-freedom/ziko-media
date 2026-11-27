@@ -48,6 +48,7 @@ class FilesConfig:
     downloads_per_minute: int = 120
     max_parallel_downloads: int = 4
     trust_proxy: bool = True
+    trusted_proxies: tuple[str, ...] = ("127.0.0.1/32", "::1/128")
     cleanup_seconds: int = 600
     secret_key: bytes = field(default=b"", repr=False)
 
@@ -111,12 +112,27 @@ class FilesConfig:
             downloads_per_minute=integer("ZM_DOWNLOADS_PER_MINUTE", 120, 1, 100_000),
             max_parallel_downloads=integer("ZM_MAX_PARALLEL_DOWNLOADS", 4, 1, 100),
             trust_proxy=get("ZM_TRUST_PROXY", "1") == "1",
+            trusted_proxies=_networks(get("ZM_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")),
             cleanup_seconds=integer("ZM_CLEANUP_SECONDS", 600, 30, 86400),
         )
 
     def with_secret(self, key: bytes) -> FilesConfig:
         from dataclasses import replace
         return replace(self, secret_key=key)
+
+
+def _networks(raw: str) -> tuple[str, ...]:
+    import ipaddress
+    nets = []
+    for part in raw.replace(";", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            nets.append(str(ipaddress.ip_network(part, strict=False)))
+        except ValueError:
+            raise FilesConfigError(f"ZM_TRUSTED_PROXIES has an invalid network: {part!r}") from None
+    return tuple(nets)
 
 
 def load_or_create_secret(path: Path) -> bytes:
