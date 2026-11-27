@@ -146,8 +146,6 @@ cat <<EOF
   Next, in Telegram:
     1. Open the master bot and send /start
     2. Tap "📁 تنظیمات فایل و لینک" and follow the step-by-step setup
-  On the server:
-    sudo ziko-media status     # settings, storage and usage
-    sudo ziko-media logs -f    # live log
-    sudo ziko-media update     # update later (keeps settings and data)
+  On the server, open the management panel (menus, no commands to remember):
+    sudo ziko-media
 EOF
