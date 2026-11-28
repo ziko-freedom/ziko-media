@@ -99,6 +99,27 @@ def box(title: str, lines: Sequence[str]) -> None:
     print(cyan("+" + "-" * (inner + 2) + "+"))
 
 
+def _center(text: str, cell_width: int) -> str:
+    """Centers ``text`` (which may carry ANSI color codes) within ``cell_width`` visible columns."""
+    text = text[: cell_width + (len(text) - visible(text))]  # trim by visible length, not raw len
+    extra = max(0, cell_width - visible(text))
+    left = extra // 2
+    return " " * left + text + " " * (extra - left)
+
+
+def cards_row(cells: Sequence[tuple[str, str, str]]) -> None:
+    """A fixed-width row of boxed stat cards: title, big value, small caption, each centered."""
+    n = len(cells)
+    inner = width() - 4
+    cw = (inner - (n - 1)) // n
+    top = cyan("+" + "+".join(["-" * cw] * n) + "+")
+    print(top)
+    print(cyan("|") + cyan("|").join(_center(t[0], cw) for t in cells) + cyan("|"))
+    print(cyan("|") + cyan("|").join(_center(bold(t[1]), cw) for t in cells) + cyan("|"))
+    print(cyan("|") + cyan("|").join(_center(dim(t[2]), cw) for t in cells) + cyan("|"))
+    print(top)
+
+
 def top_bar(state: str) -> None:
     host = socket.gethostname()
     now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
@@ -222,6 +243,20 @@ def service_pid() -> int:
     except (OSError, subprocess.TimeoutExpired):
         return 0
     return parse_uint(raw, 0)
+
+
+def master_bot_username() -> str:
+    """The master bot's @username, read from its own startup log line (main.py logs it once at
+    boot) -- no network call and no reading of the (secret) bot token needed."""
+    try:
+        out = run(["journalctl", "-u", SERVICE, "-n", "1000", "--no-pager", "-o", "cat"]).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    username = ""
+    for line in out.splitlines():
+        if "starting as @" in line:
+            username = line.rsplit("@", 1)[-1].strip()
+    return username
 
 
 def process_memory(pid: int) -> int:
@@ -359,29 +394,6 @@ def set_bot_enabled(values: dict[str, str], bot_id: int, enabled: bool) -> bool:
 
 
 # ------------------------------------------------------------------ screens
-def overview_lines(values: dict[str, str]) -> list[str]:
-    from zikomedia.status import collect
-    state = service_state()
-    report = collect(values, data_dir(values))
-    pid = service_pid()
-    lines = [
-        f"{ok(state == 'active')} Service      {state}"
-        + (dim(f"   pid {pid}, memory {human(process_memory(pid))}") if pid else ""),
-        f"{ok(bool(report.get('enabled')))} Files        {'on' if report.get('enabled') else 'off'}"
-        + dim(f"   {report.get('public_url', '')}"),
-    ]
-    if report.get("schema") is not None:
-        lines.append(f"{dim('  --  ')} Usage        {report.get('files', 0)} files, "
-                     f"{human(int(report.get('stored_bytes', 0)))} stored, {report.get('downloads', 0)} downloads, "
-                     f"{report.get('active_links', 0)} active links")
-    bots = registry_rows(values)
-    running = sum(1 for b in bots if b["enabled"])
-    lines.append(f"{dim('  --  ')} Child bots   {len(bots)} total, {running} enabled")
-    if report.get("error"):
-        lines.append(f"{red('[FAIL]')} {report['error']}")
-    return lines
-
-
 def server_lines(values: dict[str, str]) -> list[str]:
     total, used = memory()
     target = data_dir(values) if data_dir(values).exists() else Path("/")
@@ -410,9 +422,61 @@ def connectivity_lines(values: dict[str, str]) -> list[str]:
     return lines
 
 
+def overview_cards(values: dict[str, str]) -> list[tuple[str, str, str]]:
+    state = service_state()
+    pid = service_pid()
+    report = collect_report(values)
+    bots = registry_rows(values)
+    running = sum(1 for b in bots if b["enabled"])
+    username = master_bot_username()
+    if not report.get("enabled"):
+        storage_caption = "files service off"
+    elif not report.get("tenant_quota_mb"):
+        storage_caption = "quota: unlimited"
+    else:
+        storage_caption = f"quota {report['tenant_quota_mb']} MB"
+    return [
+        ("SERVICE", state.upper(), f"pid {pid} / {human(process_memory(pid))}" if pid else "not running"),
+        ("MASTER BOT", f"@{username}" if username else "unknown",
+         "polling" if state == "active" else "stopped"),
+        ("CHILD BOTS", f"{running} / {len(bots)}", f"{running} running" if bots else "none connected"),
+        ("STORAGE", human(int(report.get("stored_bytes", 0))), storage_caption),
+    ]
+
+
+def collect_report(values: dict[str, str]) -> dict[str, object]:
+    from zikomedia.status import collect
+    return collect(values, data_dir(values))
+
+
+def bots_table_lines(values: dict[str, str], *, limit: int = 8) -> list[str]:
+    bots = registry_rows(values)
+    if not bots:
+        return [dim("  (no child bots connected yet -- send /connect_bot to the master bot)")]
+    from zikomedia.status import per_tenant_usage
+    usage = per_tenant_usage(data_dir(values) / "files.sqlite3")
+    header = f"{'BOT':<22}{'OWNER':<14}{'STATUS':<12}{'FILES':>8}  {'STORAGE':>10}  {'DOWNLOADS':>10}"
+    lines = [bold(header)]
+    for b in bots[:limit]:
+        u = usage.get(int(b["bot_id"]), {"files": 0, "stored": 0, "downloads": 0})
+        status = green("enabled ") if b["enabled"] else red("disabled")
+        lines.append(f"@{str(b['username']):<21}{str(b['user_id']):<14}{status:<12}"
+                     f"{u['files']:>8}  {human(u['stored']):>10}  {u['downloads']:>10}")
+    if len(bots) > limit:
+        lines.append(dim(f"  ... and {len(bots) - limit} more (see: Child bots)"))
+    return lines
+
+
 def show_overview(values: dict[str, str]) -> None:
-    box("Status", overview_lines(values))
-    box("Server", server_lines(values))
+    cards_row(overview_cards(values))
+    print()
+    box("Resources", server_lines(values))
+    box(f"Child bots ({len(registry_rows(values))})", bots_table_lines(values))
+    report = collect_report(values)
+    if not report.get("enabled"):
+        warn("Files service is off -- run /files_setup in the master bot, or Files settings here, to turn it on.")
+    if report.get("error"):
+        fail(str(report["error"]))
 
 
 def show_connectivity(values: dict[str, str]) -> None:

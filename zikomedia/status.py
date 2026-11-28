@@ -19,6 +19,27 @@ def _size(value: int) -> str:
     return f"{value} B"
 
 
+def per_tenant_usage(db_path: Path) -> dict[int, dict[str, int]]:
+    """Per-child-bot file/storage/download counts, read-only (used by the CLI dashboard)."""
+    if not db_path.is_file():
+        return {}
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+    try:
+        rows = conn.execute(
+            "SELECT t.tenant_id, "
+            "(SELECT COUNT(*) FROM files f WHERE f.tenant_id = t.tenant_id AND f.deleted_at IS NULL) AS files, "
+            "(SELECT COALESCE(SUM(size), 0) FROM blobs b WHERE b.tenant_id = t.tenant_id AND b.refcount > 0) "
+            " AS stored, "
+            "(SELECT COALESCE(SUM(downloads), 0) FROM files f WHERE f.tenant_id = t.tenant_id) AS downloads "
+            "FROM (SELECT tenant_id FROM tenant_settings UNION SELECT DISTINCT tenant_id FROM files) t"
+        ).fetchall()
+        return {int(r[0]): {"files": int(r[1]), "stored": int(r[2]), "downloads": int(r[3])} for r in rows}
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+
+
 def collect(values: Mapping[str, str], data_dir: Path) -> dict[str, object]:
     from zikomedia import runtime_config
     values = runtime_config.merged(values, data_dir)  # settings chosen in the Telegram panel win
