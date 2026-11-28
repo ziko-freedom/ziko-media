@@ -16,7 +16,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from zikomedia.bot import MEDIA
+from zikomedia.bot import MEDIA, human_size
 from zikomedia.registry import BotTaken, LimitReached
 from zikomedia.settings import BOT_TOKEN_RE
 from zikomedia.setup_panel import HOME_CB
@@ -24,15 +24,33 @@ from zikomedia.setup_panel import HOME_CB
 logger = logging.getLogger("zikomedia.master")
 
 WELCOME = (
-    "👋 به <b>ZIKO Media</b> خوش آمدید.\n\n"
-    "ربات فایل اختصاصی خودتان را بسازید: هر فایلی به آن بفرستید، ذخیره میشود و یک لینک دانلود "
-    "امن (با رمز، انقضا و سقف دانلود اختیاری) میگیرید."
+    "به <b>ZIKO Media</b> خوش آمدید 👋\n\n"
+    "اینجا میتوانید در چند دقیقه ربات آپلود اختصاصی خودتان را بسازید 👇\n\n"
+    "➕ <b>ساخت ربات جدید</b> — ساخت ربات در ۳ قدم\n"
+    "🤖 <b>رباتهای من</b> — مدیریت و آمار رباتهای قبلی\n"
+    "📖 <b>راهنما</b> — آموزش قدمبهقدم\n\n"
+    "⚠️ <b>قبل از ساخت ربات، قوانین را بخوانید:</b>\n"
+    "• مسئولیت فایلها و محتوای ربات با خودتان است.\n"
+    "• از توکن رباتتان محافظت کنید و آن را به کسی ندهید."
 )
 CONNECT_HELP = (
-    "🔑 <b>اتصال ربات — مرحله ۱ از ۲</b>\n\n"
-    "۱. در @BotFather دستور /newbot را بفرستید و نام و یوزرنیم ربات را بدهید.\n"
-    "۲. توکنی را که BotFather میدهد همینجا بفرستید.\n\n"
-    "پیام توکن بلافاصله حذف و توکن رمزنگاریشده ذخیره میشود. انصراف: /cancel"
+    "➕ <b>ساخت ربات جدید — ۳ قدم ساده:</b>\n\n"
+    "1️⃣ به <b>@BotFather</b> بروید و با دستور <code>/newbot</code> یک ربات بسازید.\n"
+    "2️⃣ توکنی را که BotFather میدهد <b>کپی</b> کنید.\n"
+    "3️⃣ توکن را <b>همینجا بفرستید</b> — بررسی و ثبتش میکنم ✅\n\n"
+    "💡 اگر ربات قبلی دارید و توکن جدید گرفتهاید، با ارسال توکن جدید همان ربات بهروز میشود.\n"
+    "🔒 پیام توکن بلافاصله حذف و توکن رمزنگاریشده ذخیره میشود. انصراف: /cancel"
+)
+HELP = (
+    "📖 <b>راهنما</b>\n\n"
+    "<b>ساخت ربات</b>\n"
+    "۱. «➕ ساخت ربات جدید» را بزنید.\n"
+    "۲. در @BotFather با <code>/newbot</code> ربات بسازید و توکن را کپی کنید.\n"
+    "۳. توکن را اینجا بفرستید.\n\n"
+    "<b>استفاده</b>\n"
+    "ربات خودتان را باز کنید و /start بزنید. با دکمههای پایین صفحه:\n"
+    "⬆️ آپلود فایل · 📂 آپلود گروهی · 📊 آمار · 📢 پیام همگانی · ⚙️ تنظیمات · 🚫 خاموش/روشن\n\n"
+    "هر فایلی بفرستید، یک لینک دانلود امن میگیرید. رمز، انقضا و سقف دانلود لینکها از پنل وب (/panel) تنظیم میشود."
 )
 STATE_LABEL = {"running": "🟢 فعال", "starting": "🟡 در حال راهاندازی", "backoff": "🟠 تلاش مجدد",
                "token_revoked": "🔴 توکن باطل", "stopped": "⚪️ متوقف"}
@@ -48,11 +66,11 @@ class Identity:
 ProbeResult = Identity | str  # Identity, or "invalid" | "rejected" | "network"
 
 
-async def probe_token(token: str) -> ProbeResult:
+async def probe_token(token: str, factory: Any = None) -> ProbeResult:
     """Asks Telegram who owns ``token`` (getMe) without keeping the client."""
     from aiogram.utils.token import TokenValidationError
     try:
-        bot = Bot(token=token)
+        bot = factory.bot(token) if factory is not None else Bot(token=token)
     except TokenValidationError:
         return "invalid"
     try:
@@ -87,10 +105,9 @@ def create_master_router(
     router.message.filter(F.chat.type == ChatType.PRIVATE)
 
     def menu(user_id: int) -> InlineKeyboardMarkup:
-        rows = [[btn("➕ اتصال ربات جدید", "connect")], [btn("🤖 رباتهای من", "mine")]]
+        rows = [[btn("➕ ساخت ربات جدید", "connect")], [btn("🤖 رباتهای من", "mine"), btn("📖 راهنما", "help")]]
         if user_id in admin_ids:
-            rows.append([InlineKeyboardButton(text="📁 تنظیمات فایل و لینک", callback_data=HOME_CB)])
-        rows.append([btn("❓ راهنما", "help")])
+            rows.append([InlineKeyboardButton(text="📁 تنظیمات فایل و لینک (مدیر)", callback_data=HOME_CB)])
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     async def show(target: Message | CallbackQuery, text: str, markup: InlineKeyboardMarkup | None) -> None:
@@ -128,20 +145,50 @@ def create_master_router(
     async def my_bots(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         records = await registry.list_tenants(user_id=user_id)
         if not records:
-            return ("🤖 هنوز رباتی وصل نکردهاید.",
-                    InlineKeyboardMarkup(inline_keyboard=[[btn("➕ اتصال ربات جدید", "connect")],
+            return ("🤖 هنوز رباتی نساختهاید.",
+                    InlineKeyboardMarkup(inline_keyboard=[[btn("➕ ساخت ربات جدید", "connect")],
                                                           [btn("↩️ منو", "home")]]))
-        lines = ["🤖 <b>رباتهای شما</b>", ""]
-        rows: list[list[InlineKeyboardButton]] = []
-        for r in records:
-            state = STATE_LABEL.get(manager.runtime_state(r.bot_id), "⚪️") if r.enabled else "⏸ متوقف"
-            lines.append(f"• @{html.escape(r.username)} — {state}")
-            rows.append([
-                InlineKeyboardButton(text=f"↗️ @{r.username}", url=f"https://t.me/{r.username}"),
-                btn("⏸ توقف" if r.enabled else "▶️ اجرا", "toggle", r.bot_id),
-                btn("🗑 حذف", "ask_rm", r.bot_id),
-            ])
-        rows.append([btn("↩️ منو", "home")])
+        rows = [[btn(f"{'🚫' if r.locked_by_admin else ('🟢' if r.enabled else '⏸')} @{r.username}",
+                    "card", r.bot_id)] for r in records]
+        rows.append([btn("➕ ساخت ربات جدید", "connect"), btn("↩️ منو", "home")])
+        return (f"🤖 <b>رباتهای من</b> ({len(records)})\n\nرباتی را برای دیدن آمار و مدیریت انتخاب کنید.",
+                InlineKeyboardMarkup(inline_keyboard=rows))
+
+    async def bot_card(record: Any) -> tuple[str, InlineKeyboardMarkup]:
+        if record.locked_by_admin:
+            state = "🚫 غیرفعال شده توسط مدیر"
+        elif record.enabled:
+            state = STATE_LABEL.get(manager.runtime_state(record.bot_id), "⚪️")
+        else:
+            state = "⏸ متوقف"
+        lines = [f"🤖 <b>@{html.escape(record.username)}</b>", f"🆔 <b>ID:</b> <code>{record.bot_id}</code>",
+                 f"⚡️ وضعیت: {state}", ""]
+        service = controller.current() if controller is not None else None
+        if service is None:
+            lines.append("⏸ سرویس فایل هنوز روشن نشده است.")
+        else:
+            files = service.for_tenant(record.bot_id)
+            usage = await files.usage()
+            settings = await files.settings()
+            banned = await files.count_users(banned=True)
+            lines += [
+                "📊 <b>آمار کامل ربات</b>",
+                f"👥 کاربران: {usage['users']:,} (فعال: {usage['users'] - banned:,})",
+                f"🚫 مسدود: {banned:,}",
+                f"📁 فایلها: {usage['files']:,}",
+                f"⬇️ دانلودها: {usage['downloads']:,}",
+                f"🔗 لینکهای فعال: {usage['links']:,}",
+                f"💾 فضای سرور: {human_size(usage['stored'])}"
+                + (f" از {settings.quota_mb:,} MB" if settings.quota_mb else " (نامحدود)"),
+                f"🔌 سرویس فایل ربات: {'🟢 روشن' if settings.enabled else '🔴 خاموش'}",
+            ]
+        rows = [
+            [InlineKeyboardButton(text=f"↗️ باز کردن @{record.username}", url=f"https://t.me/{record.username}")],
+            [btn("⏸ توقف ربات" if record.enabled else "▶️ اجرای ربات", "toggle", record.bot_id),
+             btn("🔄 بروزرسانی", "card", record.bot_id)] if not (record.locked_by_admin and not record.enabled)
+            else [btn("🔄 بروزرسانی", "card", record.bot_id)],
+            [btn("🗑 حذف ربات", "ask_rm", record.bot_id), btn("↩️ رباتهای من", "mine")],
+        ]
         return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
     async def owned(user_id: int, bot_id: int) -> Any:
@@ -216,8 +263,8 @@ def create_master_router(
             note = "\n\n⏸ سرویس فایل هنوز توسط مدیر پلتفرم روشن نشده؛ بعد از روشن شدن خودکار کار میکند."
         await edit(bot, checking,
                    f"✅ <b>مرحله ۲ از ۲ — ربات @{html.escape(result.username)} وصل شد.</b>\n\n"
-                   "ربات خودتان را باز کنید، /start بزنید و یک فایل بفرستید تا لینک دانلود بگیرید.\n"
-                   "پنل وب: داخل ربات خودتان /panel" + note + warn,
+                   "ربات خودتان را باز کنید و /start بزنید؛ دکمههای مدیریت پایین صفحه ظاهر میشوند.\n"
+                   "هر فایلی بفرستید، لینک دانلود میگیرید." + note + warn,
                    InlineKeyboardMarkup(inline_keyboard=[
                        [InlineKeyboardButton(text=f"↗️ باز کردن @{result.username}",
                                              url=f"https://t.me/{result.username}")],
@@ -240,25 +287,32 @@ def create_master_router(
             await ack(callback)
             await show(callback, CONNECT_HELP, InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="⚙️ باز کردن @BotFather", url="https://t.me/BotFather")],
-                [btn("↩️ انصراف", "home")]]))
+                [btn("📖 آموزش ساخت ربات", "help"), btn("↩️ انصراف", "home")]]))
         elif action == "mine":
             await state.clear()
             await ack(callback)
             await show(callback, *(await my_bots(user_id)))
-        elif action in {"toggle", "ask_rm", "rm"}:
+        elif action in {"card", "toggle", "ask_rm", "rm"}:
             record = await owned(user_id, callback_data.bot_id)
             if record is None:
                 await ack(callback, "این ربات پیدا نشد.", alert=True)
                 return
-            if action == "toggle":
+            if action == "card":
+                await ack(callback)
+                await show(callback, *(await bot_card(record)))
+            elif action == "toggle":
                 enable = not record.enabled
-                await registry.set_tenant_enabled(record.bot_id, enable)
-                if enable:
-                    await manager.restart_tenant(record.bot_id)
-                else:
-                    await manager.stop_tenant(record.bot_id)
+                if enable and record.locked_by_admin:
+                    await ack(callback, "این ربات توسط مدیر غیرفعال شده است", alert=True)
+                    return
+                changed = await registry.set_tenant_enabled(record.bot_id, enable)
+                if changed:
+                    if enable:
+                        await manager.restart_tenant(record.bot_id)
+                    else:
+                        await manager.stop_tenant(record.bot_id)
                 await ack(callback, "اجرا شد" if enable else "متوقف شد")
-                await show(callback, *(await my_bots(user_id)))
+                await show(callback, *(await bot_card(await registry.get(record.bot_id))))
             elif action == "ask_rm":
                 await ack(callback)
                 await show(callback, f"🗑 ربات @{html.escape(record.username)} از ZIKO Media جدا شود؟\n\n"
@@ -268,16 +322,17 @@ def create_master_router(
             else:
                 await manager.stop_tenant(record.bot_id)
                 await registry.remove(record.bot_id)
+                service = controller.current() if controller is not None else None
+                if service is not None:
+                    # Removes the files, links, users and settings this bot ever had: if the same
+                    # Telegram bot is connected again (by anyone), it starts from a clean slate.
+                    await service.purge_tenant(record.bot_id)
                 await ack(callback, "ربات جدا شد")
                 await show(callback, *(await my_bots(user_id)))
         elif action == "help":
             await ack(callback)
-            await show(callback, (
-                "❓ <b>راهنما</b>\n\n"
-                "۱. «➕ اتصال ربات جدید» و ساخت ربات در @BotFather\n"
-                "۲. فرستادن توکن در همین گفتگو\n"
-                "۳. فرستادن فایل به ربات خودتان ← لینک دانلود\n\n"
-                "در ربات خودتان: /files فایلها، /panel پنل وب."), menu(user_id))
+            await show(callback, HELP, InlineKeyboardMarkup(inline_keyboard=[
+                [btn("➕ ساخت ربات جدید", "connect")], [btn("↩️ منو", "home")]]))
         else:
             await ack(callback)
 

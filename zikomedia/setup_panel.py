@@ -20,13 +20,14 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from zikomedia.numbers import is_uint, parse_uint
 
 logger = logging.getLogger("zikomedia.setup")
 
 HOME_CB = "zfs:home"
 SIZE_CHOICES = (5, 10, 20)
 EXPIRY_CHOICES = (1, 7, 30, 90, 365, 0)
-QUOTA_CHOICES = (512, 1024, 2048, 5120, 10240)
+QUOTA_CHOICES = (512, 1024, 2048, 5120, 10240, 0)  # 0 = unlimited
 KEYS = {"size": "ZM_MAX_MB", "expiry": "ZM_DEFAULT_EXPIRY_DAYS",
         "quota": "ZM_TENANT_QUOTA_MB"}
 WIZARD_NEXT = {"size": "expiry", "expiry": "quota", "quota": "review"}
@@ -54,12 +55,16 @@ def normalize_url(text: str) -> tuple[str | None, str | None]:
     if parts.scheme != "https":
         return None, "آدرس باید با https شروع شود (تلگرام و مرورگرها لینک امن میخواهند)."
     host = (parts.hostname or "").lower()
-    if not host or "." not in host or host in {"localhost"} or host.replace(".", "").isdigit():
+    if not host or "." not in host or host in {"localhost"} or is_uint(host.replace(".", "")):
         return None, "یک دامنه وارد کنید، مثل <code>files.example.com</code> (آدرس IP یا localhost قبول نیست)."
     if parts.path not in ("", "/") or parts.query or parts.fragment or parts.username or parts.password:
         return None, "فقط دامنه را بفرستید، بدون مسیر یا پارامتر."
     port = f":{parts.port}" if parts.port and parts.port != 443 else ""
     return f"https://{host}{port}", None
+
+
+def quota_text(mb: int) -> str:
+    return "نامحدود" if mb == 0 else f"{mb:,} MB"
 
 
 def expiry_label(days: int) -> str:
@@ -99,12 +104,16 @@ def create_setup_router(controller: Any) -> Router:
     router.message.filter(F.chat.type == ChatType.PRIVATE, F.from_user.id.in_(admin_ids))
     router.callback_query.filter(F.from_user.id.in_(admin_ids))
 
+    def size_choices() -> tuple[int, ...]:
+        """Web limits: up to 20 MB on the Telegram cloud, up to 2000 MB with a local Bot API server."""
+        return SIZE_CHOICES + ((100, 500, 2000) if current("ZM_BOT_API_URL") else ())
+
     def current(key: str, default: str = "") -> str:
         return controller.values().get(key, default)
 
     def number(key: str, default: int) -> int:
         raw = current(key, str(default)).strip()
-        return int(raw) if raw.isdigit() else default
+        return parse_uint(raw, default)
 
     def home_view() -> tuple[str, InlineKeyboardMarkup]:
         running = controller.current() is not None
@@ -120,9 +129,9 @@ def create_setup_router(controller: Any) -> Router:
             "📁 <b>ZIKO Media — فایل و لینک دانلود</b>", "",
             f"وضعیت: {state}",
             f"🌐 آدرس عمومی: {f'<code>{html.escape(url)}</code>' if url else '— تنظیم نشده'}",
-            f"📦 حداکثر حجم فایل: {number('ZM_MAX_MB', 20)} MB",
+            f"📦 سقف لینک وب: {number('ZM_MAX_MB', 20)} MB (بزرگ‌ترها در تلگرام)",
             f"⏳ انقضای پیشفرض: {expiry_label(number('ZM_DEFAULT_EXPIRY_DAYS', 30))}",
-            f"💾 سهمیه هر ربات: {number('ZM_TENANT_QUOTA_MB', 2048):,} MB",
+            f"💾 سهمیه هر ربات: {quota_text(number('ZM_TENANT_QUOTA_MB', 2048))}",
         ]
         if controller.last_error:
             lines += ["", f"⚠️ {html.escape(controller.last_error)}"]
@@ -132,7 +141,7 @@ def create_setup_router(controller: Any) -> Router:
         if url:
             rows.append([button("🔴 خاموش کردن" if enabled else "🟢 روشن کردن", "toggle")])
         rows += [
-            [button("🌐 آدرس عمومی", "url"), button("📦 حداکثر حجم", "pick", key="size")],
+            [button("🌐 آدرس عمومی", "url"), button("📦 سقف لینک وب", "pick", key="size")],
             [button("⏳ انقضا", "pick", key="expiry"), button("💾 سهمیه", "pick", key="quota")],
         ]
         if url:
@@ -145,15 +154,15 @@ def create_setup_router(controller: Any) -> Router:
         step = {"size": "۲", "expiry": "۳", "quota": "۴"}[key]
         prefix = f"مرحله {step} از ۵\n\n" if wiz else ""
         if key == "size":
-            text = (prefix + "📦 <b>حداکثر حجم هر فایل</b>\n\nربات تلگرام فقط فایلهای تا ۲۰ مگابایت را "
-                    "میتواند دریافت کند؛ عدد کمتر یعنی مصرف فضای کمتر.")
-            choices = [(f"{v} MB", v) for v in SIZE_CHOICES]
+            text = (prefix + "📦 <b>سقف لینک وب</b>\n\nفایل‌های تا این حجم روی سرور ذخیره می‌شوند و لینک دانلود وب "
+                    "هم می‌گیرند. فایل‌های بزرگ‌تر بدون محدودیت حجم، داخل تلگرام تحویل داده می‌شوند.")
+            choices = [(f"{v} MB", v) for v in size_choices()]
         elif key == "expiry":
             text = prefix + "⏳ <b>انقضای پیشفرض فایلهای جدید</b>\n\nبعد از این مدت فایل و لینکهایش خودکار پاک میشوند."
             choices = [(expiry_label(v), v) for v in EXPIRY_CHOICES]
         else:
             text = prefix + "💾 <b>سهمیهی فضای هر ربات</b>\n\nهر ربات زیرمجموعه فضای جداگانه دارد."
-            choices = [(f"{v // 1024} GB" if v >= 1024 else f"{v} MB", v) for v in QUOTA_CHOICES]
+            choices = [("نامحدود" if v == 0 else f"{v // 1024} GB" if v >= 1024 else f"{v} MB", v) for v in QUOTA_CHOICES]
         current_value = number(KEYS[key], -1)
         buttons = [button(("✅ " if v == current_value else "") + label, "set", key=key, value=v, wiz=wiz)
                    for label, v in choices]
@@ -167,7 +176,7 @@ def create_setup_router(controller: Any) -> Router:
                  f"🌐 {html.escape(current('ZM_PUBLIC_URL'))}",
                  f"📦 {number('ZM_MAX_MB', 20)} MB · "
                  f"⏳ {expiry_label(number('ZM_DEFAULT_EXPIRY_DAYS', 30))} · "
-                 f"💾 {number('ZM_TENANT_QUOTA_MB', 2048):,} MB"]
+                 f"💾 {quota_text(number('ZM_TENANT_QUOTA_MB', 2048))}"]
         if error:
             lines += ["", f"⚠️ {html.escape(error)}"]
         elif config is not None:
@@ -264,7 +273,7 @@ def create_setup_router(controller: Any) -> Router:
             await show(callback, *picker(callback_data.key, 0))
         elif action == "set" and callback_data.key in KEYS:
             key, value = callback_data.key, callback_data.value
-            allowed = {"size": SIZE_CHOICES, "expiry": EXPIRY_CHOICES, "quota": QUOTA_CHOICES}[key]
+            allowed = {"size": size_choices(), "expiry": EXPIRY_CHOICES, "quota": QUOTA_CHOICES}[key]
             if value not in allowed:
                 await ack(callback, "مقدار نامعتبر", alert=True)
                 return

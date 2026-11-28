@@ -16,6 +16,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from zikomedia.numbers import is_uint
 
 DEFAULT_ENV_FILE = Path("/etc/ziko-media/ziko-media.env")
 DEFAULT_DATA_DIR = Path("/var/lib/ziko-media")
@@ -67,7 +68,7 @@ def parse_admin_ids(raw: str) -> frozenset[int]:
     for part in re.split(r"[,;\s]+", raw.strip()):
         if not part:
             continue
-        if not part.isdigit() or int(part) <= 0:
+        if not is_uint(part) or int(part) <= 0:
             raise SettingsError(f"ZM_ADMIN_IDS contains an invalid entry: {part!r}")
         ids.add(int(part))
     if not ids:
@@ -87,7 +88,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     if level not in _LEVELS:
         raise SettingsError("ZM_LOG_LEVEL must be DEBUG, INFO, WARNING or ERROR")
     raw_max = (env.get("ZM_MAX_BOTS_PER_USER") or "1").strip()
-    if not raw_max.isdigit() or int(raw_max) > 100:
+    if not is_uint(raw_max) or int(raw_max) > 100:
         raise SettingsError("ZM_MAX_BOTS_PER_USER must be between 0 and 100")
     return Settings(
         bot_token=token,

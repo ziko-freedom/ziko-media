@@ -29,7 +29,11 @@ TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 LINK_TOKEN_BYTES = 24  # 192 bits, 32 URL-safe characters
 SESSION_HOURS = 8
 LOGIN_TOKEN_MINUTES = 10
-_SCRYPT = {"n": 2**14, "r": 8, "p": 1, "dklen": 32}
+_SCRYPT = {"n": 2**14, "r": 8, "p": 1, "dklen": 32, "maxmem": 64 * 1024 * 1024}  # legacy, read-only
+_SCRYPT_V2 = {"n": 2**15, "r": 8, "p": 1, "dklen": 32, "maxmem": 64 * 1024 * 1024}  # current cost; n can
+# rise later without invalidating existing hashes, since n is stored in each hash, not assumed from
+# code. maxmem must stay comfortably above 128*n*r bytes (OpenSSL's own default is right at that
+# edge for n=2**15 and rejects it).
 
 
 def iso(moment: datetime) -> str:
@@ -47,19 +51,28 @@ def token_hash(token: str) -> str:
 
 
 def hash_password(password: str) -> str:
+    """Current format: "scrypt2$n$r$p$salt$hash", self-describing so the cost can be raised later
+    without a migration and without breaking passwords hashed under the previous cost."""
     salt = os.urandom(16)
-    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, **_SCRYPT)
-    return "scrypt$" + base64.b64encode(salt).decode() + "$" + base64.b64encode(digest).decode()
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, **_SCRYPT_V2)
+    params = "$".join(str(_SCRYPT_V2[k]) for k in ("n", "r", "p"))
+    return f"scrypt2${params}$" + base64.b64encode(salt).decode() + "$" + base64.b64encode(digest).decode()
 
 
 def verify_password(password: str, stored: str) -> bool:
     try:
-        scheme, salt_b64, digest_b64 = stored.split("$")
-        if scheme != "scrypt":
+        parts = stored.split("$")
+        if parts[0] == "scrypt2" and len(parts) == 6:
+            _scheme, n, r, p, salt_b64, digest_b64 = parts
+            params = {"n": int(n), "r": int(r), "p": int(p), "dklen": 32, "maxmem": 64 * 1024 * 1024}
+        elif parts[0] == "scrypt" and len(parts) == 3:
+            _scheme, salt_b64, digest_b64 = parts  # pre-existing hash: verified with the old cost
+            params = _SCRYPT
+        else:
             return False
         expected = base64.b64decode(digest_b64)
-        actual = hashlib.scrypt(password.encode("utf-8"), salt=base64.b64decode(salt_b64), **_SCRYPT)
-    except (ValueError, TypeError):
+        actual = hashlib.scrypt(password.encode("utf-8"), salt=base64.b64decode(salt_b64), **params)
+    except (ValueError, TypeError, OverflowError, MemoryError):
         return False
     return hmac.compare_digest(expected, actual)
 
@@ -78,14 +91,18 @@ class TenantSettings:
     enabled: bool
     suspended: bool
     upload_policy: str
-    max_file_mb: int
+    max_file_mb: int  # owner cap per upload; 0 = unlimited (up to Telegram's own limit)
     default_expiry_days: int
-    quota_mb: int
+    quota_mb: int  # server storage per bot; 0 = unlimited
     brand_name: str
     delete_original: bool
     custom_max_file_mb: int | None
     custom_default_expiry_days: int | None
     custom_quota_mb: int | None
+    protect_content: bool = False
+    autodelete_seconds: int = 0
+    web_limit_mb: int = 20  # files above this are kept in Telegram only (no web download)
+    per_user_quota_mb: int = 0  # 0 = unlimited; caps a non-owner uploader in "everyone" bots
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +122,12 @@ class FileRecord:
     bytes_served: int
     sha256: str = ""
     storage_key: str = ""
+    tg_file_id: str | None = None
+    storage: str = "local"  # local | telegram
+
+    @property
+    def web_downloadable(self) -> bool:
+        return self.storage == "local" and bool(self.storage_key)
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +152,8 @@ class LinkView:
     file: FileRecord | None = None
     password_hash: str | None = None
     brand_name: str = ""
+    items: tuple[FileRecord, ...] = ()  # every usable file of the link (one, or several for a bundle)
+    telegram_only: bool = False  # forced join or a file above the web limit: deliver in Telegram
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +177,8 @@ def _file(row: Any) -> FileRecord:
         deleted_at=row["deleted_at"], downloads=row["downloads"], bytes_served=row["bytes_served"],
         sha256=row["sha256"] if "sha256" in keys else "",
         storage_key=row["storage_key"] if "storage_key" in keys else "",
+        tg_file_id=row["tg_file_id"] if "tg_file_id" in keys else None,
+        storage=row["storage"] if "storage" in keys else "local",
     )
 
 
@@ -166,9 +193,11 @@ def _link(row: Any) -> LinkRecord:
 
 _FILE_COLUMNS = (
     "f.id, f.tenant_id, f.uploader_id, f.blob_id, f.name, f.mime, f.kind, f.size, f.created_at, "
-    "f.expires_at, f.deleted_at, f.downloads, f.bytes_served, "
+    "f.expires_at, f.deleted_at, f.downloads, f.bytes_served, f.tg_file_id, f.storage, "
     "COALESCE(b.sha256, '') AS sha256, COALESCE(b.storage_key, '') AS storage_key"
 )
+# A file is usable when it is not deleted and its bytes exist (blob on disk, or kept in Telegram).
+_FILE_USABLE = "f.deleted_at IS NULL AND (b.id IS NOT NULL OR f.storage = 'telegram')"
 # Deleted files may outlive their blob row, hence the LEFT JOIN (tenant checked on both sides).
 _FILE_FROM = "files f LEFT JOIN blobs b ON b.id = f.blob_id AND b.tenant_id = f.tenant_id"
 _LINK_COLUMNS = (
@@ -190,6 +219,7 @@ class FileStore:
         self.max_expiry_days = max_expiry_days
         self.clock = clock or (lambda: datetime.now(UTC))
         self._conn: aiosqlite.Connection | None = None
+        self._read_conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
 
     # ------------------------------------------------------------------ lifecycle
@@ -199,10 +229,19 @@ class FileStore:
         os.chmod(self.path, 0o600)
         conn.row_factory = aiosqlite.Row
         await conn.execute("PRAGMA journal_mode=WAL")
+        # NORMAL is the recommended, still-durable setting once WAL is on (SQLite docs): a commit
+        # survives an application crash; only a whole-OS crash could lose the last few commits.
+        await conn.execute("PRAGMA synchronous=NORMAL")
         await conn.execute("PRAGMA foreign_keys=ON")
         await conn.execute("PRAGMA busy_timeout=5000")
         self._conn = conn
         await self.migrate()
+        # A second, read-only connection: in WAL mode it never queues behind the writer's lock,
+        # so a long read (an export, a dashboard query) cannot stall uploads and downloads.
+        read_conn = await aiosqlite.connect(f"file:{self.path}?mode=ro", uri=True, isolation_level=None)
+        read_conn.row_factory = aiosqlite.Row
+        await read_conn.execute("PRAGMA busy_timeout=5000")
+        self._read_conn = read_conn
 
     async def migrate(self) -> int:
         conn = self._require()
@@ -211,6 +250,8 @@ class FileStore:
         if current > LATEST:
             raise FilesStoreError(
                 f"files.sqlite3 schema v{current} is newer than this release (v{LATEST})")
+        if 0 < current < LATEST:
+            await self._snapshot_before_migration(current)
         for version, sql in MIGRATIONS:
             if version <= current:
                 continue
@@ -225,11 +266,43 @@ class FileStore:
             current = version
         return current
 
+    async def _snapshot_before_migration(self, current_version: int) -> None:
+        """Best-effort safety copy of the database file before an upgrade changes its schema.
+
+        Never blocks or fails the migration itself: a backup that cannot be written is only a
+        reason to fix backups, not a reason to refuse starting the service.
+        """
+        import sqlite3
+        target = self.path.with_name(f"{self.path.name}.pre-v{current_version}-upgrade.bak")
+        if target.exists():
+            return  # an earlier attempt at this same upgrade already made one
+
+        def copy() -> None:
+            src = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=30)
+            try:
+                dst = sqlite3.connect(str(target))
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
+            finally:
+                src.close()
+            os.chmod(target, 0o600)
+        try:
+            await asyncio.to_thread(copy)
+            logging.getLogger("zikomedia.store").info("Pre-migration snapshot written: %s", target)
+        except Exception:
+            logging.getLogger("zikomedia.store").warning(
+                "Could not write a pre-migration snapshot (continuing with the migration)", exc_info=True)
+
     async def schema_version(self) -> int:
         async with self._require().execute("PRAGMA user_version") as cur:
             return int((await cur.fetchone())[0])
 
     async def close(self) -> None:
+        if self._read_conn is not None:
+            await self._read_conn.close()
+            self._read_conn = None
         if self._conn is not None:
             await self._conn.close()
             self._conn = None
@@ -247,12 +320,16 @@ class FileStore:
             raise ValueError("tenant_id must be a non-negative integer")
         return TenantFiles(self, tenant_id)
 
+    def _reader(self) -> aiosqlite.Connection:
+        """The read-only connection once it exists, else the main one (e.g. during migrate())."""
+        return self._read_conn if self._read_conn is not None else self._require()
+
     async def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> Any:
-        async with self._require().execute(sql, tuple(params)) as cur:
+        async with self._reader().execute(sql, tuple(params)) as cur:
             return await cur.fetchone()
 
     async def _fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[Any]:
-        async with self._require().execute(sql, tuple(params)) as cur:
+        async with self._reader().execute(sql, tuple(params)) as cur:
             return list(await cur.fetchall())
 
     async def _tx(self, work: Callable[[aiosqlite.Connection], Any]) -> Any:
@@ -267,50 +344,68 @@ class FileStore:
             await conn.execute("COMMIT")
             return result
 
+    async def optimize(self) -> None:
+        """Lets SQLite refresh its query-planner statistics (cheap; recommended periodically)."""
+        await self._require().execute("PRAGMA optimize")
+
     # ------------------------------------------------------------------ public links
     async def resolve_link(self, token: str) -> LinkView:
         row = await self._fetchone(
-            f"SELECT {_LINK_COLUMNS}, f.id AS f_id, f.uploader_id, f.blob_id, f.name, f.mime, f.kind, "
-            "f.size, f.created_at AS f_created_at, f.expires_at AS f_expires_at, f.deleted_at, "
-            "f.downloads AS f_downloads, f.bytes_served, COALESCE(b.sha256, '') AS sha256, "
-            "COALESCE(b.storage_key, '') AS storage_key, "
-            "COALESCE(s.suspended, 0) AS suspended, COALESCE(s.enabled, 1) AS t_enabled, "
-            "COALESCE(s.brand_name, '') AS brand_name "
-            "FROM links l JOIN files f ON f.id = l.file_id AND f.tenant_id = l.tenant_id "
-            "LEFT JOIN blobs b ON b.id = f.blob_id AND b.tenant_id = f.tenant_id "
-            "LEFT JOIN tenant_settings s ON s.tenant_id = l.tenant_id WHERE l.token_hash = ?",
+            f"SELECT {_LINK_COLUMNS}, COALESCE(s.suspended, 0) AS suspended, "
+            "COALESCE(s.enabled, 1) AS t_enabled, COALESCE(s.brand_name, '') AS brand_name, "
+            "(SELECT COUNT(*) FROM required_channels c WHERE c.tenant_id = l.tenant_id) AS channels "
+            "FROM links l LEFT JOIN tenant_settings s ON s.tenant_id = l.tenant_id WHERE l.token_hash = ?",
             (token_hash(token),),
         )
         if row is None:
             return LinkView("not_found")
         link = _link(row)
-        file = FileRecord(
-            id=row["f_id"], tenant_id=row["tenant_id"], uploader_id=row["uploader_id"],
-            blob_id=row["blob_id"], name=row["name"], mime=row["mime"], kind=row["kind"],
-            size=row["size"], created_at=row["f_created_at"], expires_at=row["f_expires_at"],
-            deleted_at=row["deleted_at"], downloads=row["f_downloads"], bytes_served=row["bytes_served"],
-            sha256=row["sha256"], storage_key=row["storage_key"],
-        )
-        return self._judge(link, file, row)
+        records = await self.link_files(link)
+        if not records:
+            return LinkView("not_found")
+        return self._judge(link, records, row)
 
-    def _judge(self, link: LinkRecord, file: FileRecord, row: Any) -> LinkView:
+    async def link_files(self, link: LinkRecord) -> list[FileRecord]:
+        """Files of a link in order (bundle positions, or the single file). Same tenant only."""
+        ids = [int(r["file_id"]) for r in await self._fetchall(
+            "SELECT file_id FROM link_files WHERE link_id = ? AND tenant_id = ? ORDER BY position",
+            (link.id, link.tenant_id))] or [link.file_id]
+        marks = ",".join("?" * len(ids))
+        rows = await self._fetchall(
+            f"SELECT {_FILE_COLUMNS} FROM {_FILE_FROM} WHERE f.tenant_id = ? AND f.id IN ({marks})",
+            (link.tenant_id, *ids))
+        by_id = {int(r["id"]): _file(r) for r in rows}
+        return [by_id[i] for i in ids if i in by_id]
+
+    def _judge(self, link: LinkRecord, records: list[FileRecord], row: Any) -> LinkView:
         now = self.now()
-        common = {"link": link, "file": file, "password_hash": row["password_hash"],
-                  "brand_name": row["brand_name"]}
+        alive = [f for f in records if not f.deleted_at]
+        fresh = [f for f in alive if not (f.expires_at and f.expires_at <= now)]
+        usable = tuple(f for f in fresh if f.web_downloadable or f.storage == "telegram")
+        common = {"link": link, "file": (usable or alive or records)[0], "password_hash": row["password_hash"],
+                  "brand_name": row["brand_name"], "items": usable,
+                  "telegram_only": bool(row["channels"]) or any(f.storage == "telegram" for f in usable)}
         if row["suspended"] or not row["t_enabled"]:
             return LinkView("suspended", **common)
-        if file.deleted_at:
+        if not alive:
             return LinkView("deleted", **common)
         if link.revoked_at:
             return LinkView("revoked", **common)
-        if (link.expires_at and link.expires_at <= now) or (file.expires_at and file.expires_at <= now):
+        if (link.expires_at and link.expires_at <= now) or not fresh:
             return LinkView("expired", **common)
+        if not usable:
+            return LinkView("deleted", **common)
         if link.max_downloads is not None and link.downloads >= link.max_downloads:
             return LinkView("exhausted", **common)
         return LinkView("ok", **common)
 
-    async def start_download(self, link_id: int) -> bool:
-        """Atomically counts one download; False when the limit was reached meanwhile."""
+    async def start_download(self, link_id: int, *, file_id: int | None = None) -> bool:
+        """Atomically counts one download; False when the limit was reached meanwhile.
+
+        ``file_id`` is the item actually being charged for this download attempt. It defaults
+        to the link's own (nominal/first) file, but a bundle link must pass the ITEM being
+        fetched — otherwise every item's download count would land on the bundle's first file.
+        """
         async def work(conn: aiosqlite.Connection) -> bool:
             async with conn.execute(
                 "UPDATE links SET downloads = downloads + 1 WHERE id = ? AND revoked_at IS NULL "
@@ -318,23 +413,31 @@ class FileStore:
             ) as cur:
                 if cur.rowcount != 1:
                     return False
-            await conn.execute(
-                "UPDATE files SET downloads = downloads + 1 WHERE id = "
-                "(SELECT file_id FROM links WHERE id = ?)", (link_id,))
+            if file_id is not None:
+                await conn.execute("UPDATE files SET downloads = downloads + 1 WHERE id = ?", (file_id,))
+            else:
+                await conn.execute(
+                    "UPDATE files SET downloads = downloads + 1 WHERE id = "
+                    "(SELECT file_id FROM links WHERE id = ?)", (link_id,))
             return True
         return bool(await self._tx(work))
 
     async def finish_download(
-        self, *, link: LinkRecord, client: str, sent: int, status: str,
+        self, *, link: LinkRecord, client: str, sent: int, status: str, file_id: int | None = None,
     ) -> None:
+        """Records one download. ``file_id`` is the file actually served: for a bundle link this
+        is whichever item the caller requested, not ``link.file_id`` (the bundle's nominal first
+        file) — otherwise every item's bytes/download stats would land on that one file."""
+        served_file_id = file_id if file_id is not None else link.file_id
+
         async def work(conn: aiosqlite.Connection) -> None:
             await conn.execute(
                 "INSERT INTO downloads (tenant_id, link_id, file_id, at, client, bytes, status) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (link.tenant_id, link.id, link.file_id, self.now(), client[:64], sent, status[:16]))
+                (link.tenant_id, link.id, served_file_id, self.now(), client[:64], sent, status[:16]))
             await conn.execute(
                 "UPDATE files SET bytes_served = bytes_served + ? WHERE id = ? AND tenant_id = ?",
-                (sent, link.file_id, link.tenant_id))
+                (sent, served_file_id, link.tenant_id))
         await self._tx(work)
 
     # ------------------------------------------------------------------ expiration
@@ -404,6 +507,17 @@ class FileStore:
         await self._tx(work)
         return token
 
+    async def peek_login_token(self, token: str) -> bool:
+        """True if ``token`` could still be consumed (read-only; never marks it used).
+
+        Used to show a confirmation page before the token is spent, so an automated GET request
+        (a link-preview fetcher, a proxy log replay) cannot burn a one-time login link by itself.
+        """
+        row = await self._fetchone(
+            "SELECT 1 FROM login_tokens WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+            (token_hash(token), self.now()))
+        return row is not None
+
     async def consume_login_token(self, token: str, *, client: str) -> tuple[str, Session] | None:
         """Single use: returns (session id, session) or None."""
         now = self.now()
@@ -464,6 +578,32 @@ class FileStore:
             params.append(scope)
         return [dict(r) for r in await self._fetchall(sql + " ORDER BY created_at DESC LIMIT 100", params)]
 
+    async def purge_tenant(self, tenant_id: int) -> list[tuple[int, str]]:
+        """Deletes every row of ONE tenant (files, links, users, audit, sessions, settings...).
+
+        Only meaningful for a child bot (tenant_id > 0): removing it from ZIKO Media means its
+        former owner's data must not reappear if the same Telegram bot is connected by someone
+        else later. Returns (blob_id, storage_key) of every blob that was in use, so the caller
+        removes the backend files too (the rows are already gone; nothing else can reference them).
+        """
+        if tenant_id <= 0:
+            raise ValueError("purge_tenant refuses tenant_id 0 (the master bot) or below")
+        tid = tenant_id
+
+        async def work(conn: aiosqlite.Connection) -> list[tuple[int, str]]:
+            async with conn.execute("SELECT id, storage_key FROM blobs WHERE tenant_id = ?", (tid,)) as cur:
+                blobs = [(int(r["id"]), str(r["storage_key"])) for r in await cur.fetchall()]
+            for table in ("downloads", "link_files", "links", "scheduled_deletes", "required_channels",
+                          "users", "audit", "files", "blobs", "tenant_settings"):
+                await conn.execute(f"DELETE FROM {table} WHERE tenant_id = ?", (tid,))  # noqa: S608
+            await conn.execute("DELETE FROM sessions WHERE scope = ?", (tid,))
+            await conn.execute("DELETE FROM login_tokens WHERE scope = ?", (tid,))
+            await conn.execute(
+                "INSERT INTO audit (tenant_id, actor, action, target, detail, at) VALUES (0, ?, ?, ?, ?, ?)",
+                ("system", "tenant.purge", str(tid), f"{len(blobs)} blob(s)", self.now()))
+            return blobs
+        return list(await self._tx(work))
+
     # ------------------------------------------------------------------ platform-wide views
     async def tenant_ids(self) -> list[int]:
         rows = await self._fetchall(
@@ -520,22 +660,26 @@ class TenantFiles:
         row = await self.store._fetchone("SELECT * FROM tenant_settings WHERE tenant_id = ?", (self.tenant_id,))
         d = self.store.defaults
         if row is None:
-            return TenantSettings(self.tenant_id, True, False, "owner", d["max_file_mb"],
-                                  d["default_expiry_days"], d["quota_mb"], "", True, None, None, None)
+            return TenantSettings(self.tenant_id, True, False, "owner", 0, d["default_expiry_days"],
+                                  d["quota_mb"], "", True, None, None, None, web_limit_mb=d["max_file_mb"])
+
         return TenantSettings(
             tenant_id=self.tenant_id, enabled=bool(row["enabled"]), suspended=bool(row["suspended"]),
             upload_policy=row["upload_policy"],
-            max_file_mb=min(row["max_file_mb"] or d["max_file_mb"], d["max_file_mb"]),
+            max_file_mb=row["max_file_mb"] or 0,
             default_expiry_days=(row["default_expiry_days"] if row["default_expiry_days"] is not None
                                  else d["default_expiry_days"]),
-            quota_mb=row["quota_mb"] or d["quota_mb"], brand_name=row["brand_name"],
-            delete_original=bool(row["delete_original"]),
+            quota_mb=row["quota_mb"] if row["quota_mb"] is not None else d["quota_mb"],
+            brand_name=row["brand_name"], delete_original=bool(row["delete_original"]),
             custom_max_file_mb=row["max_file_mb"], custom_default_expiry_days=row["default_expiry_days"],
-            custom_quota_mb=row["quota_mb"],
+            custom_quota_mb=row["quota_mb"], protect_content=bool(row["protect_content"]),
+            autodelete_seconds=int(row["autodelete_seconds"]), web_limit_mb=d["max_file_mb"],
+            per_user_quota_mb=int(row["per_user_quota_mb"]) if "per_user_quota_mb" in row.keys() else 0,
         )
 
     _SETTING_FIELDS = frozenset({"enabled", "suspended", "upload_policy", "max_file_mb",
-                                 "default_expiry_days", "quota_mb", "brand_name", "delete_original"})
+                                 "default_expiry_days", "quota_mb", "brand_name", "delete_original",
+                                 "protect_content", "autodelete_seconds", "per_user_quota_mb"})
 
     async def update_settings(self, actor: str, **changes: Any) -> TenantSettings:
         unknown = set(changes) - self._SETTING_FIELDS
@@ -543,9 +687,11 @@ class TenantFiles:
             raise ValueError(f"unknown settings: {', '.join(sorted(unknown))}")
         if "upload_policy" in changes and changes["upload_policy"] not in ("owner", "everyone"):
             raise ValueError("upload_policy must be owner or everyone")
-        for key in ("max_file_mb", "quota_mb"):
-            if key in changes and changes[key] is not None and int(changes[key]) <= 0:
-                raise ValueError(f"{key} must be positive")
+        for key in ("max_file_mb", "quota_mb", "per_user_quota_mb"):  # 0 = unlimited, None = platform default
+            if key in changes and changes[key] is not None and int(changes[key]) < 0:
+                raise ValueError(f"{key} must not be negative")
+        if "autodelete_seconds" in changes and not 0 <= int(changes["autodelete_seconds"]) <= 86400:
+            raise ValueError("autodelete_seconds must be between 0 and 86400")
         if "default_expiry_days" in changes and changes["default_expiry_days"] is not None:
             value = int(changes["default_expiry_days"])
             if not 0 <= value <= self.store.max_expiry_days:
@@ -575,6 +721,15 @@ class TenantFiles:
         return await self.settings()
 
     # ------------------------------------------------------------------ usage & users
+    async def uploader_usage(self, uploader_id: int) -> int:
+        """Bytes of this user's own files actually stored on this server (their share of the bot's
+        disk quota). Telegram-only files are excluded: they use no server disk at all. A best-effort
+        number: cross-user deduplication savings are not split back out per uploader."""
+        row = await self.store._fetchone(
+            "SELECT COALESCE(SUM(f.size), 0) FROM files f WHERE f.tenant_id = ? AND f.uploader_id = ? "
+            "AND f.deleted_at IS NULL AND f.storage = 'local'", (self.tenant_id, uploader_id))
+        return int(row[0])
+
     async def usage(self) -> dict[str, int]:
         row = await self.store._fetchone(
             "SELECT (SELECT COUNT(*) FROM files WHERE tenant_id = ? AND deleted_at IS NULL) AS files, "
@@ -622,6 +777,25 @@ class TenantFiles:
             await self._audit(conn, actor, "user.ban" if banned else "user.unban", str(user_id))
         await self.store._tx(work)
 
+    async def count_users(self, *, banned: bool | None = None, exclude: int | None = None) -> int:
+        """O(1) via the primary key index; use this instead of ``len(list_users(limit=...))``."""
+        where, params = ["tenant_id = ?"], [self.tenant_id]
+        if banned is not None:
+            where.append("banned = ?")
+            params.append(int(banned))
+        if exclude is not None:
+            where.append("user_id != ?")
+            params.append(exclude)
+        row = await self.store._fetchone(f"SELECT COUNT(*) FROM users WHERE {' AND '.join(where)}", params)
+        return int(row[0])
+
+    async def broadcast_targets(self, *, exclude: int) -> list[int]:
+        """Non-banned user IDs other than ``exclude`` (the owner); only their IDs, nothing else."""
+        rows = await self.store._fetchall(
+            "SELECT user_id FROM users WHERE tenant_id = ? AND banned = 0 AND user_id != ? "
+            "ORDER BY user_id", (self.tenant_id, exclude))
+        return [int(r["user_id"]) for r in rows]
+
     async def list_users(self, *, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
         rows = await self.store._fetchall(
             "SELECT u.user_id, u.first_seen, u.last_seen, u.uploads, u.banned, "
@@ -649,7 +823,7 @@ class TenantFiles:
 
     async def add_file(
         self, *, uploader_id: int, sha256: str, size: int, storage_key: str, name: str, mime: str,
-        kind: str, expires_at: str | None, tg_unique_id: str | None = None,
+        kind: str, expires_at: str | None, tg_unique_id: str | None = None, tg_file_id: str | None = None,
     ) -> FileRecord:
         if kind not in KINDS:
             raise ValueError("unsupported kind")
@@ -669,9 +843,10 @@ class TenantFiles:
                                     (tid, sha256)) as cur:
                 blob_id = (await cur.fetchone())["id"]
             async with conn.execute(
-                "INSERT INTO files (tenant_id, uploader_id, blob_id, tg_unique_id, name, mime, kind, size, "
-                "created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-                (tid, uploader_id, blob_id, tg_unique_id, name, mime, kind, size, now, expires_at)) as cur:
+                "INSERT INTO files (tenant_id, uploader_id, blob_id, tg_unique_id, tg_file_id, name, mime, kind, "
+                "size, created_at, expires_at, storage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local') RETURNING id",
+                (tid, uploader_id, blob_id, tg_unique_id, tg_file_id, name, mime, kind, size, now,
+                 expires_at)) as cur:
                 file_id = (await cur.fetchone())["id"]
             await self._audit(conn, f"user:{uploader_id}", "file.upload", str(file_id), f"{kind} {size} bytes")
             return int(file_id)
@@ -680,10 +855,37 @@ class TenantFiles:
         assert record is not None
         return record
 
+    async def add_telegram_file(
+        self, *, uploader_id: int, size: int, name: str, mime: str, kind: str, expires_at: str | None,
+        tg_file_id: str, tg_unique_id: str | None = None,
+    ) -> FileRecord:
+        """A file kept only in Telegram (above the web limit): no blob, delivered by the bot."""
+        if kind not in KINDS:
+            raise ValueError("unsupported kind")
+        if not tg_file_id:
+            raise ValueError("tg_file_id is required")
+        now = self.store.now()
+        tid = self.tenant_id
+
+        async def work(conn: aiosqlite.Connection) -> int:
+            async with conn.execute(
+                "INSERT INTO files (tenant_id, uploader_id, blob_id, tg_unique_id, tg_file_id, name, mime, kind, "
+                "size, created_at, expires_at, storage) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'telegram') "
+                "RETURNING id",
+                (tid, uploader_id, tg_unique_id, tg_file_id, name, mime, kind, max(0, size), now,
+                 expires_at)) as cur:
+                file_id = (await cur.fetchone())["id"]
+            await self._audit(conn, f"user:{uploader_id}", "file.upload", str(file_id),
+                              f"{kind} {size} bytes (telegram)")
+            return int(file_id)
+        record = await self.get_file(await self.store._tx(work))
+        assert record is not None
+        return record
+
     async def get_file(self, file_id: int, *, include_deleted: bool = False) -> FileRecord | None:
         sql = f"SELECT {_FILE_COLUMNS} FROM {_FILE_FROM} WHERE f.id = ? AND f.tenant_id = ?"
         if not include_deleted:
-            sql += " AND f.deleted_at IS NULL AND b.id IS NOT NULL"
+            sql += f" AND {_FILE_USABLE}"
         row = await self.store._fetchone(sql, (int(file_id), self.tenant_id))
         return _file(row) if row else None
 
@@ -757,9 +959,11 @@ class TenantFiles:
                     row = await cur.fetchone()
                 if row is None:
                     continue  # other tenant, unknown or already deleted: indistinguishable
+                # Single-file links die with their file; a bundle lives while any of its files remains.
                 await conn.execute(
-                    "UPDATE links SET revoked_at = ? WHERE file_id = ? AND tenant_id = ? AND revoked_at IS NULL",
-                    (now, file_id, tid))
+                    "UPDATE links SET revoked_at = ? WHERE file_id = ? AND tenant_id = ? AND revoked_at IS NULL "
+                    "AND id NOT IN (SELECT link_id FROM link_files WHERE tenant_id = ?)",
+                    (now, file_id, tid, tid))
                 async with conn.execute(
                     "UPDATE blobs SET refcount = refcount - 1 WHERE id = ? AND tenant_id = ? AND refcount > 0 "
                     "RETURNING id, refcount, storage_key", (row["blob_id"], tid)) as cur:
@@ -809,6 +1013,102 @@ class TenantFiles:
         link = await self.get_link(link_id)
         assert link is not None
         return link, token
+
+    async def create_bundle_link(
+        self, file_ids: Iterable[int], *, created_by: int, expires_days: int | None = None,
+        max_downloads: int | None = None, password: str | None = None, actor: str | None = None,
+    ) -> tuple[LinkRecord, str]:
+        """One link for several files of THIS tenant (kept in the given order)."""
+        ids = list(dict.fromkeys(int(i) for i in file_ids))
+        if not 1 <= len(ids) <= 100:
+            raise ValueError("a bundle holds 1 to 100 files")
+        for file_id in ids:
+            if await self.get_file(file_id) is None:
+                raise NotFound("file not found")
+        link, token = await self.create_link(ids[0], created_by=created_by, expires_days=expires_days,
+                                             max_downloads=max_downloads, password=password, actor=actor)
+        if len(ids) == 1:
+            return link, token
+        tid = self.tenant_id
+
+        async def work(conn: aiosqlite.Connection) -> None:
+            for position, file_id in enumerate(ids):
+                await conn.execute(
+                    "INSERT INTO link_files (link_id, tenant_id, file_id, position) VALUES (?, ?, ?, ?)",
+                    (link.id, tid, file_id, position))
+            await self._audit(conn, actor or f"user:{created_by}", "link.bundle", str(link.id), f"{len(ids)} files")
+        await self.store._tx(work)
+        return link, token
+
+    # ------------------------------------------------------------------ forced join
+    MAX_CHANNELS = 5
+
+    async def required_channels(self) -> list[dict[str, Any]]:
+        rows = await self.store._fetchall(
+            "SELECT chat_id, title, invite_url, added_at FROM required_channels WHERE tenant_id = ? "
+            "ORDER BY added_at", (self.tenant_id,))
+        return [dict(r) for r in rows]
+
+    async def add_required_channel(self, *, chat_id: int, title: str, invite_url: str, actor: str) -> None:
+        if not invite_url.startswith("https://t.me/"):
+            raise ValueError("invite_url must be a t.me link")
+        current = await self.required_channels()
+        if len(current) >= self.MAX_CHANNELS and all(c["chat_id"] != chat_id for c in current):
+            raise ValueError(f"at most {self.MAX_CHANNELS} channels")
+        now = self.store.now()
+        tid = self.tenant_id
+
+        async def work(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                "INSERT INTO required_channels (tenant_id, chat_id, title, invite_url, added_at) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant_id, chat_id) DO UPDATE SET "
+                "title = excluded.title, invite_url = excluded.invite_url",
+                (tid, int(chat_id), title[:128], invite_url[:256], now))
+            await self._audit(conn, actor, "channel.add", str(chat_id), title[:128])
+        await self.store._tx(work)
+
+    async def remove_required_channel(self, chat_id: int, *, actor: str) -> bool:
+        tid = self.tenant_id
+
+        async def work(conn: aiosqlite.Connection) -> bool:
+            async with conn.execute("DELETE FROM required_channels WHERE tenant_id = ? AND chat_id = ?",
+                                    (tid, int(chat_id))) as cur:
+                removed = cur.rowcount == 1
+            if removed:
+                await self._audit(conn, actor, "channel.remove", str(chat_id))
+            return removed
+        return bool(await self.store._tx(work))
+
+    # ------------------------------------------------------------------ automatic deletion
+    async def schedule_deletes(self, chat_id: int, message_ids: Iterable[int], seconds: int) -> None:
+        at = iso(self.store.clock() + timedelta(seconds=max(1, int(seconds))))
+        tid = self.tenant_id
+        ids = [int(m) for m in message_ids]
+
+        async def work(conn: aiosqlite.Connection) -> None:
+            for message_id in ids:
+                await conn.execute(
+                    "INSERT INTO scheduled_deletes (tenant_id, chat_id, message_id, delete_at) VALUES (?, ?, ?, ?)",
+                    (tid, int(chat_id), message_id, at))
+        await self.store._tx(work)
+
+    async def due_deletes(self, limit: int = 200) -> list[tuple[int, int, int]]:
+        """(row id, chat id, message id) of messages to delete now."""
+        rows = await self.store._fetchall(
+            "SELECT id, chat_id, message_id FROM scheduled_deletes WHERE tenant_id = ? AND delete_at <= ? "
+            "ORDER BY delete_at LIMIT ?", (self.tenant_id, self.store.now(), limit))
+        return [(int(r["id"]), int(r["chat_id"]), int(r["message_id"])) for r in rows]
+
+    async def forget_deletes(self, row_ids: Iterable[int]) -> None:
+        ids = [int(i) for i in row_ids]
+        if not ids:
+            return
+        tid = self.tenant_id
+
+        async def work(conn: aiosqlite.Connection) -> None:
+            for row_id in ids:
+                await conn.execute("DELETE FROM scheduled_deletes WHERE id = ? AND tenant_id = ?", (row_id, tid))
+        await self.store._tx(work)
 
     async def get_link(self, link_id: int) -> LinkRecord | None:
         row = await self.store._fetchone(

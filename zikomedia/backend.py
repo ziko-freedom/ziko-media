@@ -20,11 +20,12 @@ import hashlib
 import os
 import re
 import secrets
+import shutil
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-CHUNK = 256 * 1024
+CHUNK = 1024 * 1024  # a larger chunk means far fewer asyncio.to_thread() round-trips per file
 _KEY = re.compile(r"^t(\d{1,20})/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{64})$")
 
 
@@ -110,6 +111,21 @@ class LocalBackend:
 
     def new_writer(self, limit: int) -> BlobWriter:
         return BlobWriter(self.incoming / f"{secrets.token_hex(16)}.part", limit)
+
+    # A fixed safety margin for metadata, WAL files and other writes that are not blob bytes, so
+    # the free-space check below still leaves room for the database to keep working.
+    FREE_SPACE_MARGIN_MB = 256
+
+    def has_room_for(self, size: int) -> bool:
+        """False once free disk space would drop below the safety margin after writing ``size``
+        more bytes. The registration process has no admin-approval gate, so without this check
+        an open server would keep accepting uploads from any number of bots until the disk is
+        full and the shared SQLite database itself stops being able to write."""
+        try:
+            free = shutil.disk_usage(self.root).free
+        except OSError:
+            return True  # cannot tell; do not block uploads over a transient stat failure
+        return free - size >= self.FREE_SPACE_MARGIN_MB * 1024 * 1024
 
     def commit(self, writer: BlobWriter, tenant_id: int) -> tuple[str, bool]:
         """Moves a finished upload into place. Returns (storage key, already existed)."""

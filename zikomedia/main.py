@@ -5,7 +5,7 @@ import asyncio
 import logging
 import os
 
-from aiogram import Bot, Dispatcher
+from aiogram import Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, BotCommandScopeChat
 
@@ -14,8 +14,11 @@ from zikomedia.logs import setup_logging
 from zikomedia.master import create_master_router
 from zikomedia.registry import BotRegistry
 from zikomedia.runner import ChildManager
+from zikomedia.delivery import delete_sweeper
+from zikomedia.master import probe_token
 from zikomedia.service import start_files
 from zikomedia.settings import load_settings
+from zikomedia.telegram import BotFactory
 
 logger = logging.getLogger("zikomedia.main")
 
@@ -27,9 +30,12 @@ async def run() -> None:
     settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     registry = BotRegistry(settings.data_dir / "bots.sqlite3", settings.data_dir / "bot-tokens.key",
                            max_per_user=settings.max_bots_per_user)
-    bot = Bot(token=settings.bot_token)
-    manager = ChildManager(registry=registry, master_bot=bot)
+    factory = BotFactory.from_env(os.environ, data_dir=settings.data_dir)
+    await factory.prepare(settings.bot_token, int(settings.bot_token.split(":", 1)[0]))
+    bot = factory.bot(settings.bot_token)
+    manager = ChildManager(registry=registry, master_bot=bot, bots=factory)
     controller = None
+    sweeper: asyncio.Task[None] | None = None
     try:
         await registry.initialize()
         me = await bot.get_me()
@@ -37,12 +43,15 @@ async def run() -> None:
         # The files service is configured from the master bot (/files_setup); while it is off the
         # files routers pass every update on.
         controller = await start_files(settings=settings, registry=registry, manager=manager)
+        controller.usernames[0] = me.username or ""
+        sweeper = asyncio.create_task(delete_sweeper(controller.current, bot, 0), name="zikomedia-deletes-0")
         dp = Dispatcher(storage=MemoryStorage())
         dp.include_router(controller.create_setup_router())
         dp.include_router(controller.create_router(tenant_id=0, owner_ids=settings.admin_ids))
         dp.include_router(create_master_router(
             registry=registry, manager=manager, controller=controller,
-            admin_ids=settings.admin_ids, master_bot_id=me.id))
+            admin_ids=settings.admin_ids, master_bot_id=me.id,
+            probe=lambda token: probe_token(token, factory)))
         await bot.delete_webhook(drop_pending_updates=False)
         await bot.set_my_commands([
             BotCommand(command="start", description="منوی اصلی"),
@@ -63,6 +72,9 @@ async def run() -> None:
         await manager.start_all()
         await dp.start_polling(bot, allowed_updates=["message", "callback_query"], close_bot_session=False)
     finally:
+        if sweeper is not None:
+            sweeper.cancel()
+            await asyncio.gather(sweeper, return_exceptions=True)
         await manager.close()
         if controller is not None:
             await controller.close()

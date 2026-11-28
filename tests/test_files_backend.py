@@ -56,7 +56,7 @@ def test_invalid_keys_are_rejected(tmp_path: Path, key: str) -> None:
 
 async def test_ranged_reads_stream_in_chunks(tmp_path: Path) -> None:
     b = backend(tmp_path)
-    data = os.urandom(700_000)
+    data = os.urandom(2_500_000)  # a few times CHUNK (1 MiB), so a full read still spans several chunks
     w = b.new_writer(len(data))
     w.write(data)
     key, _ = b.commit(w, 1)

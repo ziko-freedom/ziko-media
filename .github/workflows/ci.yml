@@ -11,6 +11,9 @@ permissions:
 
 jobs:
   test:
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -19,14 +22,29 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: requirements-dev.txt
       - name: Install dependencies
-        run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
+        run: python -m pip install --disable-pip-version-check --upgrade -r requirements-dev.txt
       - name: Lint
         run: ruff check zikomedia tests
       - name: Shell scripts
         run: bash -n install.sh && bash -n scripts/uninstall.sh && shellcheck --severity=error install.sh scripts/uninstall.sh
       - name: Tests
         run: python -m pytest -q -ra
+
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install pip-audit
+        run: python -m pip install --disable-pip-version-check "pip-audit>=2.7,<3"
+      - name: Audit runtime and dev requirements
+        run: pip-audit -r requirements-dev.txt --strict --progress-spinner off

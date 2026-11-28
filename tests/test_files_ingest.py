@@ -36,30 +36,69 @@ async def test_same_telegram_file_is_not_downloaded_twice_within_a_tenant(tmp_pa
 
 
 @pytest.mark.parametrize(("file_id", "size"), [("f1", 50 * 1024 * 1024), ("too-big", None)])
-async def test_size_limits(tmp_path: Path, file_id: str, size: int | None) -> None:
+async def test_files_above_the_web_limit_stay_in_telegram(tmp_path: Path, file_id: str, size: int | None) -> None:
     svc = await make_service(tmp_path)
     bot = FakeBot({"f1": b"x"})
-    with pytest.raises(IngestError) as caught:
-        await svc.ingestor.ingest(bot, svc.for_tenant(5), extract(document_message(file_id, "U", size)),
-                                  uploader_id=9)
-    assert caught.value.code == "too_large"
+    result = await svc.ingestor.ingest(bot, svc.for_tenant(5), extract(document_message(file_id, "U", size)),
+                                       uploader_id=9)
+    assert result.file.storage == "telegram" and result.file.tg_file_id == file_id
+    assert not result.file.web_downloadable and bot.downloads == 0
+    assert (await svc.for_tenant(5).usage())["stored"] == 0  # no server storage used
+    view = await svc.store.resolve_link(result.token)
+    assert view.state == "ok" and view.telegram_only
     await svc.store.close()
 
 
-async def test_quota_and_suspension(tmp_path: Path) -> None:
+async def test_owner_size_cap_and_unlimited(tmp_path: Path) -> None:
+    svc = await make_service(tmp_path)
+    files = svc.for_tenant(5)
+    bot = FakeBot({"f1": b"x"})
+    await files.update_settings("owner:7", max_file_mb=10)
+    with pytest.raises(IngestError) as caught:
+        await svc.ingestor.ingest(bot, files, extract(document_message("f1", "U", 50 * 1024 * 1024)), uploader_id=9)
+    assert caught.value.code == "too_large" and caught.value.info["limit_mb"] == 10
+    await files.update_settings("owner:7", max_file_mb=None)  # unlimited again
+    assert (await files.settings()).max_file_mb == 0
+    result = await svc.ingestor.ingest(bot, files, extract(document_message("f1", "U", 3 * 1024 ** 3)), uploader_id=9)
+    assert result.file.storage == "telegram" and result.file.size == 3 * 1024 ** 3
+    await svc.store.close()
+
+
+async def test_quota_overflow_falls_back_to_telegram_and_unlimited_quota(tmp_path: Path) -> None:
     svc = await make_service(tmp_path)
     files = svc.for_tenant(5)
     await files.update_settings("admin:1", quota_mb=1)
     bot = FakeBot({"small": b"s" * 10, "big": b"b" * 1_100_000})
-    await svc.ingestor.ingest(bot, files, extract(document_message("small", "U1", None)), uploader_id=9)
-    with pytest.raises(IngestError) as caught:
-        await svc.ingestor.ingest(bot, files, extract(document_message("big", "U2", None)), uploader_id=9)
-    assert caught.value.code == "quota"
-    assert list(svc.backend.incoming.iterdir()) == []  # the partial upload was removed
+    small = await svc.ingestor.ingest(bot, files, extract(document_message("small", "U1", None)), uploader_id=9)
+    assert small.file.storage == "local"
+    big = await svc.ingestor.ingest(bot, files, extract(document_message("big", "U2", None)), uploader_id=9)
+    assert big.file.storage == "telegram"  # over quota: kept in Telegram instead of being refused
+    assert list(svc.backend.incoming.iterdir()) == []
+    await files.update_settings("admin:1", quota_mb=0)  # 0 = unlimited
+    assert (await files.settings()).quota_mb == 0
+    again = await svc.ingestor.ingest(bot, files, extract(document_message("big", "U3", None)), uploader_id=9)
+    assert again.file.storage == "local"
     await files.update_settings("admin:1", suspended=True)
     with pytest.raises(IngestError) as caught:
         await svc.ingestor.ingest(bot, files, extract(document_message("small", "U1", None)), uploader_id=9)
     assert caught.value.code == "suspended"
+    await svc.store.close()
+
+
+async def test_low_disk_space_falls_back_to_telegram_only(tmp_path: Path) -> None:
+    """Protects the shared SQLite database: an unapproved flood of bots must not be able to fill
+    the disk, since every tenant writes to the same database file."""
+    svc = await make_service(tmp_path)
+    files = svc.for_tenant(5)
+    bot = FakeBot({"f": b"x" * 1000})
+    svc.backend.FREE_SPACE_MARGIN_MB = 1  # keep the test from depending on the real free space
+    svc.backend.has_room_for = lambda size: False
+    result = await svc.ingestor.ingest(bot, files, extract(document_message("f", "U1", None)), uploader_id=9)
+    assert result.file.storage == "telegram"
+    assert list(svc.backend.incoming.iterdir()) == []  # nothing was written to disk
+    svc.backend.has_room_for = lambda size: True  # disk freed up again
+    again = await svc.ingestor.ingest(bot, files, extract(document_message("f", "U2", None)), uploader_id=9)
+    assert again.file.storage == "local"
     await svc.store.close()
 
 

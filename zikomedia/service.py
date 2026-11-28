@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,8 @@ class FilesService:
         self.backend = backend or LocalBackend(config.storage_dir)
         self.ingestor = Ingestor(self.backend)
         self.hooks = PlatformHooks()
+        self.usernames: dict[int, str] = {}  # tenant_id -> bot username (for t.me delivery links)
+        self._last_optimize: Any = None
         self._runner: Any = None
         self._cleanup_task: asyncio.Task[None] | None = None
 
@@ -89,6 +93,10 @@ class FilesService:
     def link_url(self, token: str) -> str:
         return f"{self.config.public_url}/d/{token}"
 
+    def telegram_url(self, tenant_id: int, token: str) -> str | None:
+        username = self.usernames.get(tenant_id)
+        return f"https://t.me/{username}?start={token}" if username else None
+
     async def issue_login_url(self, *, user_id: int, tenant_id: int) -> str:
         """One-time dashboard login link. Platform admins on the master bot get the master scope."""
         scope = MASTER_SCOPE if tenant_id == MASTER_TENANT and user_id in self.admin_ids else tenant_id
@@ -98,6 +106,17 @@ class FilesService:
     async def delete_files(self, files: TenantFiles, file_ids: Iterable[int], *, actor: str) -> None:
         """Deletes files of ONE tenant and removes blobs nothing refers to any more."""
         await self.release_blobs(await files.delete_files(list(file_ids), actor=actor))
+
+    async def purge_tenant(self, tenant_id: int) -> None:
+        """Deletes ALL data and stored files of one child bot. Irreversible; call only once the
+        bot is fully disconnected, so nothing can still be writing to it."""
+        blobs = await self.store.purge_tenant(tenant_id)
+        for _blob_id, key in blobs:
+            try:
+                await asyncio.to_thread(self.backend.delete, key)
+            except Exception as exc:
+                logger.warning("Blob removal during purge failed tenant=%s error=%s",
+                               tenant_id, type(exc).__name__)
 
     async def release_blobs(self, released: Iterable[tuple[int, str]]) -> int:
         released = list(released)
@@ -120,11 +139,44 @@ class FilesService:
         # Blobs released by deletions that were interrupted before their backend removal.
         removed += await self.release_blobs(await self.store.orphan_blobs())
         leftovers = await asyncio.to_thread(self.backend.sweep_incoming)
+        bot_api_swept = await asyncio.to_thread(self._sweep_bot_api_cache)
+        if self._optimize_due():
+            await self.store.optimize()
         await self.store.prune()
-        result = {"expired_blobs": len(expired), "removed_blobs": removed, "partial_uploads": leftovers}
+        result = {"expired_blobs": len(expired), "removed_blobs": removed, "partial_uploads": leftovers,
+                  "bot_api_cache_files": bot_api_swept}
         if any(result.values()):
             logger.info("Files cleanup %s", result)
         return result
+
+    _BOT_API_CACHE_MAX_AGE_HOURS = 72
+
+    def _sweep_bot_api_cache(self) -> int:
+        """The local Bot API server keeps a permanent copy of every file it has served; without
+        this, that directory grows without bound. Telegram re-fetches a file for the bot on
+        demand, so files here are a cache, not the only copy, and are safe to age out."""
+        directory = self.config.bot_api_files
+        if not self.config.bot_api_url or directory is None or not directory.is_dir():
+            return 0
+        cutoff = time.time() - self._BOT_API_CACHE_MAX_AGE_HOURS * 3600
+        removed = 0
+        for path in directory.rglob("*"):
+            try:
+                if path.is_file() and path.stat().st_mtime < cutoff:
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                continue
+        return removed
+
+    _optimize_interval = timedelta(hours=6)
+
+    def _optimize_due(self) -> bool:
+        now = datetime.now(UTC)
+        if self._last_optimize is None or now - self._last_optimize >= self._optimize_interval:
+            self._last_optimize = now
+            return True
+        return False
 
     async def cleanup_loop(self) -> None:
         while True:
@@ -160,6 +212,7 @@ class FilesController:
         self.data_dir = settings.database_path.parent
         self.admin_ids = frozenset(settings.admin_ids)
         self._service: FilesService | None = None
+        self.usernames: dict[int, str] = {}  # shared with every service instance
         self.last_error: str | None = None
         self._lock = asyncio.Lock()
 
@@ -204,6 +257,7 @@ class FilesController:
             if service is None:
                 return False, None
             self._install_hooks(service)
+            service.usernames = self.usernames
             try:
                 await service.start()
             except OSError as exc:
@@ -224,7 +278,9 @@ class FilesController:
                     for t in await registry.list_tenants()]
 
         async def set_bot_enabled(bot_id: int, enabled: bool) -> None:
-            await registry.set_tenant_enabled(bot_id, enabled)
+            # This hook is only reachable from the platform-admin web panel (do_bot_toggle checks
+            # session.is_master), so it always carries the admin lock with it.
+            await registry.set_tenant_enabled(bot_id, enabled, by_admin=True)
             if enabled:
                 await manager.restart_tenant(bot_id)
             else:

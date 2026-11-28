@@ -34,3 +34,10 @@ def test_service_matches_installer_paths() -> None:
         assert value in unit and value in installer
     assert "User=ziko-media" in unit and "ProtectSystem=strict" in unit
     assert "-m zikomedia.main" in unit
+
+
+def test_service_has_the_additional_hardening() -> None:
+    unit = (ROOT / "deploy/ziko-media.service").read_text(encoding="utf-8")
+    for directive in ("RestrictNamespaces=true", "ProtectProc=invisible", "MemoryMax=", "TasksMax=",
+                      "SystemCallFilter=~@privileged"):
+        assert directive in unit, directive

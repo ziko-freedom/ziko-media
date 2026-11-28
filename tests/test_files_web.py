@@ -1,7 +1,9 @@
 """Download server and web dashboard (aiohttp test server, no network)."""
 from __future__ import annotations
 
+import asyncio
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +12,7 @@ import pytest
 pytest.importorskip("aiosqlite")
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
-from zikomedia.web import create_app, parse_range  # noqa: E402
+from zikomedia.web import FILES_WEB, create_app, parse_range  # noqa: E402
 from files_helpers import make_service, store_blob  # noqa: E402
 
 DATA = bytes(range(256)) * 4000
@@ -35,7 +37,9 @@ async def client_for(tmp: Path, **overrides: Any) -> tuple[Any, TestClient, list
 
 async def login(svc: Any, client: TestClient, *, user_id: int, tenant_id: int) -> str:
     token = (await svc.issue_login_url(user_id=user_id, tenant_id=tenant_id)).split("t=", 1)[1]
-    response = await client.get(f"/panel/login?t={token}", allow_redirects=False)
+    confirm = await client.get(f"/panel/login?t={token}")
+    assert confirm.status == 200 and "value=\'" + token in await confirm.text()
+    response = await client.post("/panel/login", data={"t": token}, allow_redirects=False)
     assert response.status == 303 and "HttpOnly" in response.headers["Set-Cookie"]
     page = await (await client.get("/panel/")).text()
     return re.search(r"name=csrf value='([^']+)'", page).group(1)
@@ -52,6 +56,9 @@ def test_parse_range() -> None:
 
 
 async def test_download_full_range_head_and_limit(tmp_path: Path) -> None:
+    """max_downloads=2: a full read charges #1; a Range read that is not a genuine resume of an
+    interrupted transfer (the full read above completed) charges #2; a third attempt is refused.
+    An invalid Range is rejected on its own terms and never consumes a download."""
     svc, client, _ = await client_for(tmp_path)
     file = await store_blob(svc, 101, DATA, name="گزارش «نهایی».pdf")
     _link, token = await svc.for_tenant(101).create_link(file.id, created_by=7, max_downloads=2)
@@ -62,19 +69,79 @@ async def test_download_full_range_head_and_limit(tmp_path: Path) -> None:
         head = await client.head(f"/d/{token}/raw")
         assert head.status == 200 and head.headers["Content-Length"] == str(len(DATA))
         full = await client.get(f"/d/{token}/raw")
-        assert full.status == 200 and await full.read() == DATA
+        assert full.status == 200 and await full.read() == DATA  # download #1
         assert full.headers["Content-Disposition"].startswith("attachment;")
         assert "filename*=UTF-8''" in full.headers["Content-Disposition"]
         assert str(svc.config.storage_dir) not in str(dict(full.headers))
+        bad = await client.get(f"/d/{token}/raw", headers={"Range": "bytes=99999999-"})
+        assert bad.status == 416  # rejected outright; does not spend a download
         part = await client.get(f"/d/{token}/raw", headers={"Range": "bytes=1000-1999"})
         assert part.status == 206 and part.headers["Content-Range"] == f"bytes 1000-1999/{len(DATA)}"
-        assert await part.read() == DATA[1000:2000]
-        assert (await client.get(f"/d/{token}/raw")).status == 200  # 2nd counted download
+        assert await part.read() == DATA[1000:2000]  # download #2 (the prior transfer had completed)
         assert (await client.get(f"/d/{token}/raw")).status == 410  # limit 2 reached
-        resumed = await client.get(f"/d/{token}/raw", headers={"Range": "bytes=5000-"})
-        assert resumed.status == 206 and await resumed.read() == DATA[5000:]  # same client resumes
-        bad = await client.get(f"/d/{token}/raw", headers={"Range": "bytes=99999999-"})
-        assert bad.status == 416
+    finally:
+        await client.close()
+        await svc.store.close()
+
+
+async def test_range_request_cannot_bypass_the_download_limit(tmp_path: Path) -> None:
+    """A completed (uninterrupted) transfer must not grant a free continuation.
+
+    Previously, any Range request from the same client within a short window skipped the
+    download count entirely, so a client could burn the quota on a 1-byte Range request and then
+    fetch the rest of the file for free with a second Range request. A resume window is only
+    meant for a transfer that was actually cut off mid-stream.
+    """
+    svc, client, _ = await client_for(tmp_path)
+    file = await store_blob(svc, 101, DATA)
+    _link, token = await svc.for_tenant(101).create_link(file.id, created_by=7, max_downloads=1)
+    try:
+        tiny = await client.get(f"/d/{token}/raw", headers={"Range": "bytes=0-0"})
+        assert tiny.status == 206 and await tiny.read() == DATA[:1]  # the whole 1-byte range: complete
+        rest = await client.get(f"/d/{token}/raw", headers={"Range": "bytes=1-"})
+        assert rest.status == 410  # refused: the limit (1) was already spent, and nothing to resume
+    finally:
+        await client.close()
+        await svc.store.close()
+
+
+async def test_an_interrupted_transfer_can_still_resume_without_a_second_charge(tmp_path: Path) -> None:
+    """A genuinely cut-off download (connection dropped mid-stream) may still finish for free.
+
+    Real interruption is simulated directly on the resume window (the same state the server sets
+    for a transfer it detects as incomplete), since forcing a real socket drop isn't reliable here.
+    """
+    svc, client, _ = await client_for(tmp_path)
+    file = await store_blob(svc, 101, DATA)
+    link, token = await svc.for_tenant(101).create_link(file.id, created_by=7, max_downloads=1)
+    resume_key = (link.id, "test-client")
+    try:
+        web_app = client.app[FILES_WEB]
+        # Fix the "client identity" the server computes, rather than assume what address the test
+        # transport reports as the peer (IPv4 "127.0.0.1" vs IPv6 "::1" differ by environment) --
+        # the resume window is keyed on exactly that value.
+        web_app.client = lambda request: "test-client"
+        first = await client.get(f"/d/{token}/raw", headers={"Range": "bytes=0-0"})
+        assert first.status == 206  # spends the only allowed download
+        await first.read()
+        # The client having read the full body does NOT prove the server's handler finished: it
+        # still has its own "finally" block to run as a separately-scheduled coroutine (pop this
+        # very key, then await finish_download()), and the client can observe end-of-body before
+        # that runs. The key starting absent makes "key not in resume" useless as a finished
+        # signal here (it is trivially true from the start) -- wait instead for finish_download's
+        # own write to land, which can only happen once everything before it, including the pop,
+        # has already executed (same coroutine, no yield point between them).
+        for _ in range(200):
+            logged = await svc.store._fetchone(
+                "SELECT 1 FROM downloads WHERE link_id = ? AND status LIKE 'complete%'", (link.id,))
+            if logged is not None:
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("server-side cleanup of the completed download never settled")
+        web_app.resume[resume_key] = time.time() + 60  # as if that read was interrupted instead
+        resumed = await client.get(f"/d/{token}/raw", headers={"Range": "bytes=1-"})
+        assert resumed.status == 206 and await resumed.read() == DATA[1:]
     finally:
         await client.close()
         await svc.store.close()
@@ -96,6 +163,44 @@ async def test_password_flow(tmp_path: Path) -> None:
         forged = location.rsplit(".", 1)[0] + ".deadbeef"
         assert (await client.get(forged, allow_redirects=False)).status == 303
     finally:
+        await client.close()
+        await svc.store.close()
+
+
+async def test_password_attempts_are_capped_across_links_not_just_per_link(tmp_path: Path) -> None:
+    """A per-link cap alone lets one client exhaust many links' worth of scrypt checks; the total
+    across all links from one client must also be bounded."""
+    svc, client, _ = await client_for(tmp_path)
+    file = await store_blob(svc, 101, DATA)
+    tenant = svc.for_tenant(101)
+    hit_429 = False
+    for i in range(35):
+        _link, token = await tenant.create_link(file.id, created_by=7, password=f"pass{i}")
+        resp = await client.post(f"/d/{token}", data={"password": "wrong"}, allow_redirects=False)
+        if resp.status == 429:
+            hit_429 = True
+            break
+    assert hit_429  # the per-IP limiter (30 per 10 minutes) stops it well before 35 distinct links
+    await client.close()
+    await svc.store.close()
+
+
+async def test_password_verification_concurrency_is_bounded(tmp_path: Path) -> None:
+    """Many simultaneous checks must not all run scrypt at once; excess requests are refused
+    instead of queueing unboundedly behind the shared thread pool."""
+    svc, client, _ = await client_for(tmp_path)
+    file = await store_blob(svc, 101, DATA)
+    tenant = svc.for_tenant(101)
+    web_app = client.app[FILES_WEB]
+    assert web_app.password_slots.acquire("global")
+    assert web_app.password_slots.acquire("global")
+    try:
+        _link, token = await tenant.create_link(file.id, created_by=7, password="pass1234")
+        resp = await client.post(f"/d/{token}", data={"password": "pass1234"}, allow_redirects=False)
+        assert resp.status == 429  # both of the 2 global slots are already held
+    finally:
+        web_app.password_slots.release("global")
+        web_app.password_slots.release("global")
         await client.close()
         await svc.store.close()
 
@@ -154,7 +259,7 @@ async def test_child_owner_is_confined_to_own_tenant(tmp_path: Path) -> None:
             "csrf": csrf, "enabled": "1", "upload_policy": "everyone", "max_file_mb": "9999",
             "default_expiry_days": "7", "brand_name": "Shop", "delete_original": "0", "quota_mb": "1"})
         settings = await svc.for_tenant(101).settings()
-        assert settings.upload_policy == "everyone" and settings.max_file_mb == svc.config.max_file_mb
+        assert settings.upload_policy == "everyone" and settings.max_file_mb == 4000  # capped
         assert settings.custom_quota_mb is None  # only platform admins may change quotas
         assert (await client.post("/panel/files/delete", data={"csrf": csrf, "ids": str(mine.id)})).status == 200
         assert await svc.for_tenant(101).get_file(mine.id) is None
@@ -188,8 +293,105 @@ async def test_login_link_is_single_use(tmp_path: Path) -> None:
     svc, client, _ = await client_for(tmp_path)
     try:
         token = (await svc.issue_login_url(user_id=7, tenant_id=101)).split("t=", 1)[1]
-        assert (await client.get(f"/panel/login?t={token}", allow_redirects=False)).status == 303
-        assert (await client.get(f"/panel/login?t={token}", allow_redirects=False)).status == 403
+        assert (await client.post("/panel/login", data={"t": token}, allow_redirects=False)).status == 303
+        assert (await client.post("/panel/login", data={"t": token}, allow_redirects=False)).status == 403
+    finally:
+        await client.close()
+        await svc.store.close()
+
+
+async def test_login_get_does_not_consume_the_token(tmp_path: Path) -> None:
+    """A GET (an automated link-preview fetch) must never burn the one-time login token."""
+    svc, client, _ = await client_for(tmp_path)
+    try:
+        token = (await svc.issue_login_url(user_id=7, tenant_id=101)).split("t=", 1)[1]
+        for _ in range(3):
+            page = await client.get(f"/panel/login?t={token}")
+            assert page.status == 200 and "ورود" in await page.text()
+        response = await client.post("/panel/login", data={"t": token}, allow_redirects=False)
+        assert response.status == 303  # still usable: none of the GETs consumed it
+        assert (await client.get(f"/panel/login?t={token}")).status == 403  # now spent
+    finally:
+        await client.close()
+        await svc.store.close()
+
+
+async def test_bundle_page_and_telegram_only_files(tmp_path: Path) -> None:
+    svc, client, _ = await client_for(tmp_path)
+    svc.usernames[101] = "a_bot"
+    files = svc.for_tenant(101)
+    one = await store_blob(svc, 101, DATA, name="one.bin")
+    two = await store_blob(svc, 101, b"two", name="two.bin")
+    _link, token = await files.create_bundle_link([one.id, two.id], created_by=7)
+    try:
+        page = await (await client.get(f"/d/{token}")).text()
+        assert "one.bin" in page and "two.bin" in page and "?i=1" in page and "t.me/a_bot?start=" in page
+        assert await (await client.get(f"/d/{token}/raw?i=1")).read() == b"two"
+        assert (await client.get(f"/d/{token}/raw?i=5")).status == 404
+        big = await files.add_telegram_file(uploader_id=7, size=5 * 1024 ** 3, name="big.mkv", mime="video/mp4",
+                                            kind="video", expires_at=None, tg_file_id="TG")
+        _l, big_token = await files.create_link(big.id, created_by=7)
+        landing = await client.get(f"/d/{big_token}")
+        text = await landing.text()
+        assert landing.status == 200 and f"t.me/a_bot?start={big_token}" in text and "/raw" not in text
+        assert (await client.get(f"/d/{big_token}/raw", allow_redirects=False)).status == 303
+    finally:
+        await client.close()
+        await svc.store.close()
+
+
+async def test_bundle_max_downloads_is_one_grant_for_the_whole_bundle(tmp_path: Path) -> None:
+    """max_downloads=1 on a bundle must allow fetching every item once, not just the first one."""
+    svc, client, _ = await client_for(tmp_path)
+    client.app[FILES_WEB].client = lambda request: "test-client"  # a fixed, known client identity
+    files = svc.for_tenant(101)
+    one = await store_blob(svc, 101, b"one-data", name="one.bin")
+    two = await store_blob(svc, 101, b"two-data", name="two.bin")
+    three = await store_blob(svc, 101, b"three-data", name="three.bin")
+    link, token = await files.create_bundle_link([one.id, two.id, three.id], created_by=7, max_downloads=1)
+    try:
+        r0 = await client.get(f"/d/{token}/raw?i=0")
+        assert r0.status == 200 and await r0.read() == b"one-data"
+        r1 = await client.get(f"/d/{token}/raw?i=1")
+        assert r1.status == 200 and await r1.read() == b"two-data"  # would have been 410 before the fix
+        r2 = await client.get(f"/d/{token}/raw?i=2")
+        assert r2.status == 200 and await r2.read() == b"three-data"
+        # stats landed on the actual files served, not all three on item 0. The per-request
+        # finally block that records this can finish a beat after the response body is fully
+        # read, so poll briefly instead of asserting on the very next line.
+        for _ in range(20):
+            f_two, f_three = await files.get_file(two.id), await files.get_file(three.id)
+            if f_two.bytes_served and f_three.bytes_served:
+                break
+            await asyncio.sleep(0.02)
+        assert f_two.bytes_served == len(b"two-data")
+        assert f_three.bytes_served == len(b"three-data")
+        # the credit was spent on THIS link, but a different bundle link has its own, unspent one
+        other_link, other_token = await files.create_bundle_link([one.id, two.id], created_by=7, max_downloads=1)
+        other = await client.get(f"/d/{other_token}/raw?i=0")
+        assert other.status == 200
+        assert link.id != other_link.id
+        # ...and this link's own credit really is spent: a 4th distinct item would now be refused
+        # (simulated here by revisiting item 0 after the in-memory bundle grant is cleared)
+        web_app = client.app[FILES_WEB]
+        web_app.bundle_grant.pop((link.id, "test-client"), None)
+        exhausted = await client.get(f"/d/{token}/raw?i=0")
+        assert exhausted.status == 410
+    finally:
+        await client.close()
+        await svc.store.close()
+
+
+async def test_forced_join_moves_web_links_to_telegram(tmp_path: Path) -> None:
+    svc, client, _ = await client_for(tmp_path)
+    svc.usernames[101] = "a_bot"
+    files = svc.for_tenant(101)
+    record = await store_blob(svc, 101, DATA)
+    _link, token = await files.create_link(record.id, created_by=7)
+    await files.add_required_channel(chat_id=-1001, title="News", invite_url="https://t.me/news", actor="o")
+    try:
+        assert "t.me/a_bot?start=" in await (await client.get(f"/d/{token}")).text()
+        assert (await client.get(f"/d/{token}/raw", allow_redirects=False)).status == 303
     finally:
         await client.close()
         await svc.store.close()

@@ -35,7 +35,15 @@ ProtectHostname=true
 RestrictSUIDSGID=true
 RestrictRealtime=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+ProtectProc=invisible
+ProcSubset=pid
+# Raise if real usage needs more: a stuck run shows in `systemctl status` / `journalctl`, not a
+# silent hang. Chosen generously above normal use (streamed I/O never holds a file in memory).
+MemoryMax=768M
+TasksMax=256
 SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
 SystemCallErrorNumber=EPERM
 SystemCallArchitectures=native
 

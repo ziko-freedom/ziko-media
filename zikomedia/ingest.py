@@ -114,17 +114,48 @@ class Ingestor:
         self.blob_lock = asyncio.Lock()
 
     async def ingest(
-        self, bot: Any, files: TenantFiles, incoming: Incoming, *, uploader_id: int,
+        self, bot: Any, files: TenantFiles, incoming: Incoming, *, uploader_id: int, is_owner: bool = True,
     ) -> IngestResult:
+        """Stores a Telegram file and creates its link.
+
+        Files up to the web limit (20 MB on the public Bot API) are copied to this server and get a
+        web download link. Larger files, and files that do not fit the bot's storage quota (overall
+        or, for a non-owner uploader, their own per-user share of it), are kept in Telegram only (no
+        server storage) and are delivered by the bot itself.
+        """
         settings = await files.settings()
         if settings.suspended or not settings.enabled:
             raise IngestError("suspended")
-        limit = settings.max_file_mb * MB
-        if incoming.size is not None and incoming.size > limit:
+        cap = settings.max_file_mb * MB  # owner limit; 0 = unlimited
+        if cap and incoming.size is not None and incoming.size > cap:
             raise IngestError("too_large", limit_mb=settings.max_file_mb)
-        usage = await files.usage()
-        quota = settings.quota_mb * MB
+        web_limit = settings.web_limit_mb * MB
+        quota = settings.quota_mb * MB  # 0 = unlimited
+        per_user_quota = 0 if is_owner else settings.per_user_quota_mb * MB
         expires_at = files.expiry_for(settings)
+
+        async def keep_in_telegram(size: int | None) -> IngestResult:
+            record = await files.add_telegram_file(
+                uploader_id=uploader_id, size=size or 0, name=incoming.name, mime=incoming.mime,
+                kind=incoming.kind, expires_at=expires_at, tg_file_id=incoming.file_id,
+                tg_unique_id=incoming.unique_id)
+            _link, token = await files.create_link(record.id, created_by=uploader_id)
+            return IngestResult(record, token, False)
+
+        async def over_quota(size: int) -> bool:
+            if quota and usage["stored"] + size > quota:
+                return True
+            if per_user_quota and await files.uploader_usage(uploader_id) + size > per_user_quota:
+                return True
+            # Registration has no admin-approval gate, so any number of bots can be connected and
+            # upload at once: without this, their combined writes can fill the disk and break the
+            # one shared SQLite database for every tenant, not just this one. Falling back to
+            # Telegram-only storage (like a quota overflow) keeps the upload working for the user
+            # instead of just failing it.
+            if not await asyncio.to_thread(self.backend.has_room_for, size):
+                logger.warning("Disk low, storing tenant=%s file in Telegram only", files.tenant_id)
+                return True
+            return False
 
         async with self.blob_lock:
             reuse = await files.reusable_blob(incoming.unique_id)
@@ -136,41 +167,44 @@ class Ingestor:
                     record = await files.add_file(
                         uploader_id=uploader_id, sha256=sha256, size=size, storage_key=key,
                         name=incoming.name, mime=incoming.mime, kind=incoming.kind,
-                        expires_at=expires_at, tg_unique_id=incoming.unique_id)
+                        expires_at=expires_at, tg_unique_id=incoming.unique_id, tg_file_id=incoming.file_id)
         if record is not None:
             _link, token = await files.create_link(record.id, created_by=uploader_id)
             return IngestResult(record, token, True)
 
-        if incoming.size is not None and usage["stored"] + incoming.size > quota:
-            raise IngestError("quota", quota_mb=settings.quota_mb)
+        usage = await files.usage()
+        if incoming.size is not None and (incoming.size > web_limit or await over_quota(incoming.size)):
+            return await keep_in_telegram(incoming.size)
 
         async with self._slots:
             try:
                 info = await bot.get_file(incoming.file_id)
             except Exception as exc:
                 if "too big" in str(exc).lower():
-                    raise IngestError("too_large", limit_mb=min(settings.max_file_mb, 20)) from None
+                    return await keep_in_telegram(incoming.size)
                 logger.warning("getFile failed tenant=%s error=%s", files.tenant_id, type(exc).__name__)
                 raise IngestError("telegram") from None
-            if info.file_size is not None and info.file_size > limit:
-                raise IngestError("too_large", limit_mb=settings.max_file_mb)
+            if info.file_size is not None and (info.file_size > web_limit or await over_quota(info.file_size)):
+                return await keep_in_telegram(info.file_size)
             if not info.file_path:
                 raise IngestError("telegram")
-            writer = self.backend.new_writer(limit)
+            writer = self.backend.new_writer(web_limit)
             try:
                 try:
                     await bot.download_file(info.file_path, destination=writer,
-                                            timeout=DOWNLOAD_TIMEOUT, chunk_size=256 * 1024)
+                                            timeout=DOWNLOAD_TIMEOUT, chunk_size=1024 * 1024)
                 except TooLarge:
-                    raise IngestError("too_large", limit_mb=settings.max_file_mb) from None
+                    writer.abort()
+                    return await keep_in_telegram(incoming.size)
                 except Exception as exc:
                     logger.warning("Telegram download failed tenant=%s error=%s",
                                    files.tenant_id, type(exc).__name__)
                     raise IngestError("telegram") from None
                 if writer.size == 0:
                     raise IngestError("empty")
-                if usage["stored"] + writer.size > quota:
-                    raise IngestError("quota", quota_mb=settings.quota_mb)
+                if await over_quota(writer.size):
+                    writer.abort()
+                    return await keep_in_telegram(writer.size)
                 async with self.blob_lock:
                     try:
                         key, existed = await asyncio.to_thread(self.backend.commit, writer, files.tenant_id)
@@ -181,7 +215,7 @@ class Ingestor:
                     record = await files.add_file(
                         uploader_id=uploader_id, sha256=writer.sha256, size=writer.size, storage_key=key,
                         name=incoming.name, mime=incoming.mime, kind=incoming.kind, expires_at=expires_at,
-                        tg_unique_id=incoming.unique_id)
+                        tg_unique_id=incoming.unique_id, tg_file_id=incoming.file_id)
             finally:
                 if not writer.closed or writer.path.exists():
                     writer.abort()

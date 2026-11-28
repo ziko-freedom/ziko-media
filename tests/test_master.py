@@ -103,6 +103,23 @@ async def test_bad_tokens_are_refused(tmp_path: Path, result: Any, text: str) ->
     await registry.close()
 
 
+async def test_owner_cannot_re_enable_a_bot_the_admin_disabled(tmp_path: Path) -> None:
+    dp, bot, _session, registry, manager = await harness(tmp_path, None)
+    await registry.add(user_id=7, bot_id=777000, username="files_bot", token=TOKEN)
+    assert await registry.set_tenant_enabled(777000, False, by_admin=True)
+    manager.stopped.clear()
+    await dp.feed_update(bot, press(7, MenuCB(action="toggle", bot_id=777000).pack()))
+    record = await registry.get(777000)
+    # Refused: still disabled, still locked, and nothing was (re)started.
+    assert record.enabled is False and record.locked_by_admin is True and manager.started == []
+    # An admin re-enable clears the lock, and the owner's own toggle works normally again.
+    assert await registry.set_tenant_enabled(777000, True, by_admin=True)
+    await dp.feed_update(bot, press(7, MenuCB(action="toggle", bot_id=777000).pack()))
+    record = await registry.get(777000)
+    assert record.enabled is False and manager.stopped == [777000]
+    await registry.close()
+
+
 async def test_owners_cannot_manage_each_others_bots(tmp_path: Path) -> None:
     dp, bot, _session, registry, manager = await harness(tmp_path, None)
     await registry.add(user_id=7, bot_id=777000, username="files_bot", token=TOKEN)

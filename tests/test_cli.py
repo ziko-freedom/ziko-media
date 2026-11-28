@@ -53,3 +53,21 @@ def test_menu_choice_parsing() -> None:
 def test_human_and_bar() -> None:
     assert cli.human(1536) == "1.5 KB"
     assert "50.0%" in cli.bar(50)
+
+
+def test_terminal_output_is_ascii_only() -> None:
+    """Persian (right-to-left) text and emoji break SSH terminals: operator tools stay ASCII."""
+    root = Path(__file__).resolve().parents[1]
+    for name in ("zikomedia/cli.py", "zikomedia/status.py", "install.sh", "scripts/uninstall.sh"):
+        text = (root / name).read_text(encoding="utf-8")
+        assert all(ord(ch) < 128 for ch in text), name
+
+
+def test_domain_validation_matches_the_bot() -> None:
+    assert cli.normalize_domain("Files.Example.com/") == ("https://files.example.com", "")
+    for bad in ("", "http://x.com", "localhost", "1.2.3.4", "https://x.com/path"):
+        assert cli.normalize_domain(bad)[0] is None, bad
+
+
+def test_box_pads_coloured_lines() -> None:
+    assert cli.visible("\033[32mok\033[0m") == 2

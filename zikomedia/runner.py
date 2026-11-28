@@ -11,7 +11,9 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand
 
 from zikomedia.child import create_child_router
+from zikomedia.delivery import delete_sweeper
 from zikomedia.registry import BotRecord, BotRegistry
+from zikomedia.telegram import BotFactory
 
 logger = logging.getLogger("zikomedia.runner")
 MAX_DELAY = 60
@@ -22,9 +24,11 @@ class TokenMismatch(RuntimeError):
 
 
 class ChildManager:
-    def __init__(self, *, registry: BotRegistry, master_bot: Bot | None = None) -> None:
+    def __init__(self, *, registry: BotRegistry, master_bot: Bot | None = None,
+                 bots: BotFactory | None = None) -> None:
         self.registry = registry
         self.master_bot = master_bot
+        self.bots = bots or BotFactory()
         self.files: Any = None  # FilesController, set by zikomedia.service.start_files
         self._tasks: dict[int, asyncio.Task[None]] = {}
         self._state: dict[int, str] = {}
@@ -88,7 +92,9 @@ class ChildManager:
         delay = 2
         bot_id = record.bot_id
         while not self._closing:
-            bot = Bot(token=record.token)
+            await self.bots.prepare(record.token, bot_id)
+            bot = self.bots.bot(record.token)
+            sweeper: asyncio.Task[None] | None = None
             try:
                 me = await asyncio.wait_for(bot.get_me(), timeout=60)
                 if me.id != bot_id:
@@ -100,6 +106,10 @@ class ChildManager:
                     BotCommand(command="panel", description="ورود به پنل وب"),
                 ])
                 self._state[bot_id] = "running"
+                if self.files is not None:
+                    self.files.usernames[bot_id] = me.username or ""
+                    sweeper = asyncio.create_task(delete_sweeper(self.files.current, bot, bot_id),
+                                                  name=f"zikomedia-deletes-{bot_id}")
                 logger.info("Child bot polling bot_id=%s", bot_id)
                 await self.dispatcher(record).start_polling(
                     bot, allowed_updates=["message", "callback_query"], handle_signals=False,
@@ -117,6 +127,9 @@ class ChildManager:
                 logger.warning("Child bot stopped bot_id=%s error=%s; retry in %ss",
                                bot_id, type(exc).__name__, delay)
             finally:
+                if sweeper is not None:
+                    sweeper.cancel()
+                    await asyncio.gather(sweeper, return_exceptions=True)
                 await bot.session.close()
             if self._closing:
                 break

@@ -81,12 +81,25 @@ async def test_password_links_hash_with_scrypt(tmp_path: Path) -> None:
     file = await store_blob(svc, 101, b"x")
     _link, token = await svc.for_tenant(101).create_link(file.id, created_by=7, password="pass1234")
     view = await svc.store.resolve_link(token)
-    assert view.state == "ok" and view.password_hash and view.password_hash.startswith("scrypt$")
+    assert view.state == "ok" and view.password_hash and view.password_hash.startswith("scrypt2$")
     assert verify_password("pass1234", view.password_hash)
     assert not verify_password("wrong", view.password_hash)
     with pytest.raises(ValueError):
         await svc.for_tenant(101).create_link(file.id, created_by=7, password="abc")
     await svc.store.close()
+
+
+def test_legacy_scrypt_hashes_still_verify() -> None:
+    """Passwords hashed before the cost upgrade (format "scrypt$salt$hash") must keep working."""
+    import base64
+    import hashlib
+    salt = b"0" * 16
+    digest = hashlib.scrypt(b"old-password", salt=salt, n=2**14, r=8, p=1, dklen=32)
+    legacy = "scrypt$" + base64.b64encode(salt).decode() + "$" + base64.b64encode(digest).decode()
+    assert verify_password("old-password", legacy)
+    assert not verify_password("wrong", legacy)
+    assert not verify_password("old-password", "not$a$valid$hash$at$all")
+    assert not verify_password("old-password", "scrypt2$garbage$values$here$x$y")
 
 
 async def test_download_limit_is_atomic(tmp_path: Path) -> None:

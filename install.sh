@@ -122,7 +122,9 @@ fi
 step "Python environment"
 [[ -x "$APP_DIR/.venv/bin/python" ]] || python3.12 -m venv "$APP_DIR/.venv"
 "$APP_DIR/.venv/bin/python" -m pip install --disable-pip-version-check -q --upgrade pip
-"$APP_DIR/.venv/bin/python" -m pip install --disable-pip-version-check -q -r "$APP_DIR/requirements.txt"
+# --upgrade: an update must also move already-installed dependencies forward (security fixes),
+# not just add ones that are missing.
+"$APP_DIR/.venv/bin/python" -m pip install --disable-pip-version-check -q --upgrade -r "$APP_DIR/requirements.txt"
 ok "dependencies installed"
 
 step "Service"
@@ -145,7 +147,7 @@ c 32 "ZIKO Media is installed."
 cat <<EOF
   Next, in Telegram:
     1. Open the master bot and send /start
-    2. Tap "📁 تنظیمات فایل و لینک" and follow the step-by-step setup
+    2. Tap the files settings button and follow the step-by-step setup
   On the server, open the management panel (menus, no commands to remember):
     sudo ziko-media
 EOF

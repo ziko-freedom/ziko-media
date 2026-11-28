@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -25,6 +26,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from zikomedia import __version__
+from zikomedia.numbers import is_uint, parse_uint
 from zikomedia.settings import DEFAULT_DATA_DIR, DEFAULT_ENV_FILE, parse_admin_ids, parse_env_file
 
 SERVICE = "ziko-media"
@@ -37,6 +39,11 @@ ENV_KEYS = ("ZM_BIND", "ZM_TRUSTED_PROXIES", "ZM_LOG_LEVEL", "ZM_MAX_BOTS_PER_US
 
 
 # ------------------------------------------------------------------ output helpers
+# Terminal output is ASCII/box-drawing only: no Persian text and no emoji, because right-to-left
+# text and wide glyphs break the layout of most SSH terminals.
+_ANSI = re.compile(r"\033\[[0-9;]*m")
+
+
 def paint(text: str, code: str) -> str:
     return f"\033[{code}m{text}\033[0m" if TTY else text
 
@@ -53,6 +60,10 @@ def yellow(t: str) -> str:
     return paint(t, "33")
 
 
+def cyan(t: str) -> str:
+    return paint(t, "36")
+
+
 def dim(t: str) -> str:
     return paint(t, "2")
 
@@ -61,20 +72,68 @@ def bold(t: str) -> str:
     return paint(t, "1")
 
 
+def visible(text: str) -> int:
+    return len(_ANSI.sub("", text))
+
+
+def width() -> int:
+    return max(72, min(110, shutil.get_terminal_size((96, 30)).columns))
+
+
+def clear() -> None:
+    if TTY:
+        print("\033[H\033[2J", end="")
+
+
 def header(title: str) -> None:
     print()
-    print(bold(paint(f"━━ {title} ", "36")) + paint("━" * max(0, 56 - len(title)), "36"))
+    print(bold(cyan(f"-- {title} ")) + cyan("-" * max(0, width() - len(title) - 4)))
+
+
+def box(title: str, lines: Sequence[str]) -> None:
+    inner = width() - 4
+    print(cyan("+- ") + bold(title) + cyan(" " + "-" * max(0, inner - len(title) - 1) + "+"))
+    for line in lines:
+        pad = max(0, inner - visible(line))
+        print(cyan("| ") + line + " " * pad + cyan(" |"))
+    print(cyan("+" + "-" * (inner + 2) + "+"))
+
+
+def top_bar(state: str) -> None:
+    host = socket.gethostname()
+    now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    left = f" ZIKO MEDIA  v{__version__} "
+    right = f" {host}  |  service: {state}  |  {now} "
+    gap = max(1, width() - len(left) - len(right))
+    line = left + " " * gap + right
+    print(paint(line, "1;97;44") if TTY else line)
 
 
 def ok(flag: bool) -> str:
-    return green("●") if flag else red("●")
+    return green("[ OK ]") if flag else red("[FAIL]")
 
 
-def bar(percent: float, width: int = 22) -> str:
+def note(text: str) -> None:
+    print("  " + cyan("[INFO]") + " " + text)
+
+
+def done(text: str) -> None:
+    print("  " + green("[ OK ]") + " " + text)
+
+
+def fail(text: str) -> None:
+    print("  " + red("[FAIL]") + " " + text)
+
+
+def warn(text: str) -> None:
+    print("  " + yellow("[WARN]") + " " + text)
+
+
+def bar(percent: float, width_: int = 24) -> str:
     percent = max(0.0, min(100.0, percent))
-    filled = round(width * percent / 100)
+    filled = round(width_ * percent / 100)
     color = green if percent < 70 else yellow if percent < 90 else red
-    return color("█" * filled) + dim("░" * (width - filled)) + f" {percent:5.1f}%"
+    return color("#" * filled) + dim("." * (width_ - filled)) + f" {percent:5.1f}%"
 
 
 def human(size: float) -> str:
@@ -83,6 +142,26 @@ def human(size: float) -> str:
             return f"{size:.1f} {unit}"
         size /= 1024
     return f"{size:.1f} TB"
+
+
+def normalize_domain(text: str) -> tuple[str | None, str]:
+    """(https base URL, "") or (None, English reason). Mirrors the bot's validation."""
+    from urllib.parse import urlsplit
+    value = text.strip().rstrip("/")
+    if not value:
+        return None, "empty value"
+    if "://" not in value:
+        value = "https://" + value
+    parts = urlsplit(value)
+    if parts.scheme != "https":
+        return None, "the address must use https"
+    host = (parts.hostname or "").lower()
+    if not host or "." not in host or host == "localhost" or is_uint(host.replace(".", "")):
+        return None, "enter a domain such as files.example.com (no IP address, no localhost)"
+    if parts.path not in ("", "/") or parts.query or parts.fragment or parts.username or parts.password:
+        return None, "enter only the domain, without a path or parameters"
+    port = f":{parts.port}" if parts.port and parts.port != 443 else ""
+    return f"https://{host}{port}", ""
 
 
 # ------------------------------------------------------------------ env file
@@ -142,7 +221,7 @@ def service_pid() -> int:
         raw = run(["systemctl", "show", "-p", "MainPID", "--value", SERVICE]).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         return 0
-    return int(raw) if raw.isdigit() else 0
+    return parse_uint(raw, 0)
 
 
 def process_memory(pid: int) -> int:
@@ -257,10 +336,22 @@ def registry_rows(values: dict[str, str]) -> list[dict[str, object]]:
 
 
 def set_bot_enabled(values: dict[str, str], bot_id: int, enabled: bool) -> bool:
+    """Operator-level enable/disable (run offline, outside the running service).
+
+    Equal to the platform-admin web action: disabling here also locks the bot against the
+    owner's own "run" button in the master bot, since a server operator's decision should not
+    be one Telegram tap away from being undone.
+    """
     import sqlite3
     conn = sqlite3.connect(data_dir(values) / "bots.sqlite3", timeout=10)
     try:
-        changed = conn.execute("UPDATE bots SET enabled = ? WHERE bot_id = ?", (int(enabled), bot_id)).rowcount
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(bots)")}
+        if "locked_by_admin" not in columns:
+            conn.execute("ALTER TABLE bots ADD COLUMN locked_by_admin INTEGER NOT NULL DEFAULT 0 "
+                        "CHECK (locked_by_admin IN (0, 1))")
+        changed = conn.execute(
+            "UPDATE bots SET enabled = ?, locked_by_admin = ? WHERE bot_id = ?",
+            (int(enabled), 0 if enabled else 1, bot_id)).rowcount
         conn.commit()
         return changed == 1
     finally:
@@ -268,45 +359,64 @@ def set_bot_enabled(values: dict[str, str], bot_id: int, enabled: bool) -> bool:
 
 
 # ------------------------------------------------------------------ screens
-def show_overview(values: dict[str, str]) -> None:
+def overview_lines(values: dict[str, str]) -> list[str]:
     from zikomedia.status import collect
     state = service_state()
-    header(f"ZIKO Media {__version__}")
-    print(f"  {ok(state == 'active')} service      {state}")
-    pid = service_pid()
-    if pid:
-        print(f"  {dim('·')} process      pid {pid}, memory {human(process_memory(pid))}")
     report = collect(values, data_dir(values))
-    print(f"  {ok(bool(report.get('enabled')))} files        {'on' if report.get('enabled') else 'off'}"
-          f"  {dim(str(report.get('public_url', '')))}")
+    pid = service_pid()
+    lines = [
+        f"{ok(state == 'active')} Service      {state}"
+        + (dim(f"   pid {pid}, memory {human(process_memory(pid))}") if pid else ""),
+        f"{ok(bool(report.get('enabled')))} Files        {'on' if report.get('enabled') else 'off'}"
+        + dim(f"   {report.get('public_url', '')}"),
+    ]
     if report.get("schema") is not None:
-        print(f"  {dim('·')} usage        {report.get('files', 0)} files, {human(int(report.get('stored_bytes', 0)))}, "
-              f"{report.get('downloads', 0)} downloads, {report.get('active_links', 0)} active links")
-    print(f"  {dim('·')} child bots   {len(registry_rows(values))}")
+        lines.append(f"{dim('  --  ')} Usage        {report.get('files', 0)} files, "
+                     f"{human(int(report.get('stored_bytes', 0)))} stored, {report.get('downloads', 0)} downloads, "
+                     f"{report.get('active_links', 0)} active links")
+    bots = registry_rows(values)
+    running = sum(1 for b in bots if b["enabled"])
+    lines.append(f"{dim('  --  ')} Child bots   {len(bots)} total, {running} enabled")
     if report.get("error"):
-        print(f"  {red('!')} {report['error']}")
-    header("Server")
+        lines.append(f"{red('[FAIL]')} {report['error']}")
+    return lines
+
+
+def server_lines(values: dict[str, str]) -> list[str]:
     total, used = memory()
-    disk = shutil.disk_usage(data_dir(values) if data_dir(values).exists() else "/")
-    print(f"  CPU    {bar(cpu_percent())}   {os.cpu_count()} cores, load {os.getloadavg()[0]:.2f}")
+    target = data_dir(values) if data_dir(values).exists() else Path("/")
+    disk = shutil.disk_usage(target)
+    lines = [f"CPU    {bar(cpu_percent())}   {os.cpu_count()} cores, load {os.getloadavg()[0]:.2f}"]
     if total:
-        print(f"  RAM    {bar(100 * used / total)}   {human(used)} / {human(total)}")
-    print(f"  Disk   {bar(100 * disk.used / disk.total)}   {human(disk.free)} free")
+        lines.append(f"RAM    {bar(100 * used / total)}   {human(used)} / {human(total)}")
+    lines.append(f"Disk   {bar(100 * disk.used / disk.total)}   {human(disk.free)} free")
+    return lines
 
 
-def show_connectivity(values: dict[str, str]) -> None:
-    header("Connectivity")
-    for label, host, port in (("Internet (1.1.1.1)", "1.1.1.1", 53), ("Telegram API", "api.telegram.org", 443)):
+def connectivity_lines(values: dict[str, str]) -> list[str]:
+    lines = []
+    for label, host, port in (("Internet (1.1.1.1:53)", "1.1.1.1", 53),
+                              ("Telegram API (443)", "api.telegram.org", 443)):
         ms = tcp_ms(host, port)
-        print(f"  {ok(ms is not None)} {label:<20} {f'{ms:.0f} ms' if ms is not None else 'unreachable'}")
+        lines.append(f"{ok(ms is not None)} {label:<24} {f'{ms:.0f} ms' if ms is not None else 'unreachable'}")
     url = (panel_values(values).get("ZM_PUBLIC_URL") or values.get("ZM_PUBLIC_URL") or "").rstrip("/")
     if url:
         good, detail = https_check(f"{url}/healthz")
-        print(f"  {ok(good)} {'Public address':<20} {url}  {dim(detail)}")
+        lines.append(f"{ok(good)} {'Public address':<24} {url}  {dim(detail)}")
         if not good:
-            print(dim("      DNS, ports 80/443, HTTPS certificate or the reverse proxy is not ready yet."))
+            lines.append(dim("       DNS, ports 80/443, the HTTPS certificate or the reverse proxy is not ready."))
     else:
-        print(f"  {yellow('●')} {'Public address':<20} not set (Files settings)")
+        lines.append(f"{yellow('[WARN]')} {'Public address':<24} not set (Files settings > Public domain)")
+    return lines
+
+
+def show_overview(values: dict[str, str]) -> None:
+    box("Status", overview_lines(values))
+    box("Server", server_lines(values))
+
+
+def show_connectivity(values: dict[str, str]) -> None:
+    box("Connectivity", connectivity_lines(values))
 
 
 # ------------------------------------------------------------------ interactive menu
@@ -317,7 +427,7 @@ class Menu:
     def ask(self, prompt: str, default: str = "") -> str:
         suffix = f" [{default}]" if default else ""
         try:
-            value = self.inp(f"  {prompt}{suffix}: ").strip()
+            value = self.inp(f"  {bold('>')} {prompt}{suffix}: ").strip()
         except EOFError:
             return default
         return value or default
@@ -326,17 +436,34 @@ class Menu:
         return self.ask(f"{prompt} (y/N)").lower() in {"y", "yes"}
 
     def choose(self, title: str, items: Sequence[str]) -> int | None:
-        header(title)
-        for i, item in enumerate(items, 1):
-            print(f"  {bold(str(i)):>3}) {item}")
-        print(f"  {bold('0'):>3}) back")
-        raw = self.ask("choose")
-        if raw.isdigit() and 1 <= int(raw) <= len(items):
+        lines = [f"{bold(f'{i:>2}')}  {item}" for i, item in enumerate(items, 1)]
+        lines.append(dim(" 0  back"))
+        box(title, lines)
+        raw = self.ask("select")
+        if is_uint(raw) and 1 <= int(raw) <= len(items):
             return int(raw) - 1
         return None
 
     def pause(self) -> None:
-        self.ask(dim("Enter to continue"))
+        self.ask(dim("press Enter to continue"))
+
+
+def page(title: str) -> None:
+    clear()
+    top_bar(service_state())
+    print()
+    print("  " + bold(title))
+    print()
+
+
+def live_dashboard(values: dict[str, str]) -> None:
+    try:
+        while True:
+            page("Live dashboard  (refresh 2s, Ctrl+C to return)")
+            show_overview(values)
+            time.sleep(1.6)
+    except KeyboardInterrupt:
+        print()
 
 
 def files_menu(menu: Menu) -> None:
@@ -344,76 +471,88 @@ def files_menu(menu: Menu) -> None:
         values = read_env()
         current = {**{k: v for k, v in values.items() if k.startswith("ZM_")}, **panel_values(values)}
         enabled = current.get("ZM_ENABLED", "0") == "1"
+        page("Files settings  (shared with /files_setup in the master bot)")
         items = [
-            f"{'Turn OFF' if enabled else 'Turn ON'} the files service",
-            f"Public domain          {current.get('ZM_PUBLIC_URL', '-')}",
-            f"Max file size          {current.get('ZM_MAX_MB', '20')} MB",
-            f"Default expiry         {current.get('ZM_DEFAULT_EXPIRY_DAYS', '30')} days (0 = never)",
-            f"Quota per bot          {current.get('ZM_TENANT_QUOTA_MB', '2048')} MB",
+            f"{'Turn OFF' if enabled else 'Turn ON'} the files service      "
+            f"{green('on') if enabled else red('off')}",
+            f"Public domain            {current.get('ZM_PUBLIC_URL', dim('not set'))}",
+            f"Web link size limit      {current.get('ZM_MAX_MB', '20')} MB (larger files: Telegram only)",
+            f"Default expiry           {current.get('ZM_DEFAULT_EXPIRY_DAYS', '30')} days (0 = never)",
+            f"Storage quota per bot    {current.get('ZM_TENANT_QUOTA_MB', '2048')} MB (0 = unlimited)",
         ]
-        choice = menu.choose("Files settings (same values as /files_setup in the bot)", items)
+        choice = menu.choose("Files", items)
         if choice is None:
             return
         change: dict[str, str] = {}
         if choice == 0:
             if not enabled and not current.get("ZM_PUBLIC_URL"):
-                print(yellow("  Set the public domain first."))
+                warn("set the public domain first")
+                menu.pause()
                 continue
             change["ZM_ENABLED"] = "0" if enabled else "1"
         elif choice == 1:
-            from zikomedia.setup_panel import normalize_url
-            url, reason = normalize_url(menu.ask("domain, e.g. files.example.com"))
+            url, reason = normalize_domain(menu.ask("domain, for example files.example.com"))
             if url is None:
-                print(red(f"  {reason}".replace("<code>", "").replace("</code>", "")))
+                fail(reason)
+                menu.pause()
                 continue
             change["ZM_PUBLIC_URL"] = url
         else:
-            key, low, high = {2: ("ZM_MAX_MB", 1, 20), 3: ("ZM_DEFAULT_EXPIRY_DAYS", 0, 3650),
-                              4: ("ZM_TENANT_QUOTA_MB", 1, 10_000_000)}[choice]
+            web_cap = 2000 if values.get("ZM_BOT_API_URL") else 20
+            key, low, high = {2: ("ZM_MAX_MB", 1, web_cap), 3: ("ZM_DEFAULT_EXPIRY_DAYS", 0, 3650),
+                              4: ("ZM_TENANT_QUOTA_MB", 0, 10_000_000)}[choice]
             raw = menu.ask(f"new value ({low}-{high})")
-            if not raw.isdigit() or not low <= int(raw) <= high:
-                print(red("  invalid value"))
+            if not is_uint(raw) or not low <= int(raw) <= high:
+                fail("invalid value")
+                menu.pause()
                 continue
             change[key] = raw
         save_panel(values, change)
         restart_service()
-        print(green("  saved and applied"))
+        done("saved and applied")
+        menu.pause()
 
 
 def bots_menu(menu: Menu) -> None:
     while True:
         values = read_env()
         rows = registry_rows(values)
+        page("Child bots")
         if not rows:
-            header("Child bots")
-            print("  No child bots yet. Users connect them in the master bot (➕ اتصال ربات جدید).")
+            box("Child bots", ["No child bots yet.",
+                               dim("Users connect their bots in the master bot (button: connect a new bot).")])
             menu.pause()
             return
-        items = [f"@{r['username']:<28} owner {r['user_id']:<12} "
-                 f"{green('running') if r['enabled'] else red('stopped')}" for r in rows]
-        choice = menu.choose("Child bots (choose one to start/stop)", items)
+        items = [f"@{str(r['username']):<30} owner {str(r['user_id']):<14} "
+                 f"{green('enabled ') if r['enabled'] else red('disabled')}" for r in rows]
+        choice = menu.choose(f"Child bots ({len(rows)})  -  select one to enable/disable", items)
         if choice is None:
             return
         row = rows[choice]
         enable = not bool(row["enabled"])
-        if menu.confirm(f"{'Start' if enable else 'Stop'} @{row['username']}?"):
+        if menu.confirm(f"{'Enable' if enable else 'Disable'} @{row['username']}?"):
             set_bot_enabled(values, int(row["bot_id"]), enable)
             restart_service()
-            print(green("  done"))
+            done(f"@{row['username']} {'enabled' if enable else 'disabled'}")
+            menu.pause()
 
 
 def server_menu(menu: Menu) -> None:
     while True:
         values = read_env()
+        page("Server settings")
         items = [
-            f"Admins (master bot)          {values.get('ZM_ADMIN_IDS', '-')}",
-            f"Bots per user                {values.get('ZM_MAX_BOTS_PER_USER', '1')}",
-            f"Log level                    {values.get('ZM_LOG_LEVEL', 'INFO')}",
-            f"Listen address               {values.get('ZM_BIND', '127.0.0.1:8095')}",
+            f"Platform admins (Telegram IDs)   {values.get('ZM_ADMIN_IDS', '-')}",
+            f"Child bots per user              {values.get('ZM_MAX_BOTS_PER_USER', '1')}",
+            f"Log level                        {values.get('ZM_LOG_LEVEL', 'INFO')}",
+            f"Listen address                   {values.get('ZM_BIND', '127.0.0.1:8095')}",
+            f"Trusted proxy networks           {values.get('ZM_TRUSTED_PROXIES', '127.0.0.1/32')}",
             "Connect to a Caddy container on this server (auto-detect)",
             "Replace the master bot token",
+            f"Local Bot API server (web links up to 2000 MB)   "
+            f"{green('on') if values.get('ZM_BOT_API_URL') else dim('off')}",
         ]
-        choice = menu.choose("Server settings", items)
+        choice = menu.choose("Server", items)
         if choice is None:
             return
         change: dict[str, str | None] = {}
@@ -421,86 +560,224 @@ def server_menu(menu: Menu) -> None:
             raw = menu.ask("numeric Telegram IDs, comma separated", values.get("ZM_ADMIN_IDS", ""))
             try:
                 change["ZM_ADMIN_IDS"] = ",".join(str(i) for i in sorted(parse_admin_ids(raw)))
-            except ValueError as exc:
-                print(red(f"  {exc}"))
+            except ValueError:
+                fail("enter numeric Telegram user IDs, for example 123456789")
+                menu.pause()
                 continue
         elif choice == 1:
             raw = menu.ask("0-100")
-            if not raw.isdigit() or int(raw) > 100:
-                print(red("  invalid value"))
+            if not is_uint(raw) or int(raw) > 100:
+                fail("invalid value")
+                menu.pause()
                 continue
             change["ZM_MAX_BOTS_PER_USER"] = raw
         elif choice == 2:
             raw = menu.ask("DEBUG / INFO / WARNING / ERROR", values.get("ZM_LOG_LEVEL", "INFO")).upper()
             if raw not in {"DEBUG", "INFO", "WARNING", "ERROR"}:
-                print(red("  invalid value"))
+                fail("invalid value")
+                menu.pause()
                 continue
             change["ZM_LOG_LEVEL"] = raw
         elif choice == 3:
             raw = menu.ask("host:port", values.get("ZM_BIND", "127.0.0.1:8095"))
             host, _, port = raw.rpartition(":")
-            if not host or not port.isdigit():
-                print(red("  invalid address"))
+            if not host or not is_uint(port) or not 1 <= int(port) <= 65535:
+                fail("invalid address")
+                menu.pause()
                 continue
             change["ZM_BIND"] = raw
         elif choice == 4:
+            raw = menu.ask("networks, comma separated", values.get("ZM_TRUSTED_PROXIES", "127.0.0.1/32"))
+            import ipaddress
+            try:
+                nets = [str(ipaddress.ip_network(p.strip(), strict=False)) for p in raw.split(",") if p.strip()]
+            except ValueError:
+                fail("invalid network")
+                menu.pause()
+                continue
+            change["ZM_TRUSTED_PROXIES"] = ",".join(nets)
+        elif choice == 5:
             found = docker_gateway()
             if found is None:
-                print(yellow("  No running Caddy container found. Use 'Listen address' for a host proxy."))
+                warn("no running Caddy container found; set 'Listen address' for a proxy on the host")
+                menu.pause()
                 continue
             gateway, subnet, caddy = found.split("|")
-            print(f"  Caddy container {bold(caddy)}: gateway {gateway}, network {subnet}")
+            note(f"Caddy container {bold(caddy)}: gateway {gateway}, network {subnet}")
             if not menu.confirm(f"Listen on {gateway}:8095 and trust {subnet}?"):
                 continue
             change.update(ZM_BIND=f"{gateway}:8095", ZM_TRUSTED_PROXIES=subnet)
-            print(dim(f"  In that Caddyfile:  <domain> {{ reverse_proxy {gateway}:8095 }}"))
+            note(f"In that Caddyfile:  <your-domain> {{ reverse_proxy {gateway}:8095 }}")
+        elif choice == 6:
+            if replace_token(menu):
+                restart_service()
+            menu.pause()
+            continue
         else:
-            if not replace_token(menu):
-                continue
-            restart_service()
+            local_bot_api_menu(menu)
             continue
         set_env_values(env_path(), change)
         restart_service()
-        print(green("  saved and applied"))
+        done("saved and applied")
+        menu.pause()
+
+
+BOT_API_CONTAINER = "ziko-media-botapi"
+BOT_API_IMAGE = "aiogram/telegram-bot-api:9.2"  # pinned: ":latest" can change under a running server
+BOT_API_ENV = Path("/etc/ziko-media/bot-api.env")
+BOT_API_PORT = 8081
+
+
+def bot_api_running() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    try:
+        out = run(["docker", "ps", "--filter", f"name=^{BOT_API_CONTAINER}$", "--format", "{{.Names}}"]).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return BOT_API_CONTAINER in out.split()
+
+
+def local_bot_api_menu(menu: Menu) -> None:
+    """Runs Telegram's official Bot API server in Docker so web links work up to 2000 MB."""
+    while True:
+        values = read_env()
+        enabled = bool(values.get("ZM_BOT_API_URL"))
+        page("Local Bot API server  (web links up to 2000 MB)")
+        box("Status", [
+            f"{ok(enabled)} Configured     {values.get('ZM_BOT_API_URL', 'no (Telegram cloud, web limit 20 MB)')}",
+            f"{ok(bot_api_running())} Container      {BOT_API_CONTAINER}",
+            dim("Large files are delivered inside Telegram either way; this only raises the web limit."),
+        ])
+        choice = menu.choose("Local Bot API", ["Disable and return to the Telegram cloud" if enabled
+                                                else "Enable (needs Docker and an api_id from my.telegram.org)"])
+        if choice is None:
+            return
+        if enabled:
+            disable_bot_api(menu, values)
+        else:
+            enable_bot_api(menu, values)
+        menu.pause()
+
+
+def enable_bot_api(menu: Menu, values: dict[str, str]) -> None:
+    import getpass
+    if shutil.which("docker") is None:
+        fail("Docker is not installed on this server")
+        return
+    note("Create an application at https://my.telegram.org > API development tools.")
+    api_id = menu.ask("api_id (numbers only)")
+    if not is_uint(api_id):
+        fail("api_id must be a number")
+        return
+    api_hash = getpass.getpass("  > api_hash (hidden): ").strip()
+    if len(api_hash) != 32 or any(c not in "0123456789abcdef" for c in api_hash.lower()):
+        fail("api_hash must be 32 hexadecimal characters")
+        return
+    warn("Every bot is logged out of the Telegram cloud once. Going back later needs ~10 minutes.")
+    if not menu.confirm("Start the local Bot API server now?"):
+        return
+    files_dir = data_dir(values) / "bot-api"
+    files_dir.mkdir(parents=True, exist_ok=True)
+    # Owner only. The Docker container is started as host root below, which bypasses file
+    # permissions outright, so it does not need group or world access to bind-mount into itself.
+    os.chmod(files_dir, 0o700)
+    BOT_API_ENV.write_text(f"TELEGRAM_API_ID={api_id}\nTELEGRAM_API_HASH={api_hash}\nTELEGRAM_LOCAL=1\n",
+                           encoding="utf-8")
+    os.chmod(BOT_API_ENV, 0o600)
+    del api_hash
+    subprocess.call(["docker", "rm", "-f", BOT_API_CONTAINER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    code = subprocess.call(["docker", "run", "-d", "--name", BOT_API_CONTAINER, "--restart", "unless-stopped",
+                            "--env-file", str(BOT_API_ENV), "-v", f"{files_dir}:/var/lib/telegram-bot-api",
+                            "-p", f"127.0.0.1:{BOT_API_PORT}:8081", BOT_API_IMAGE])
+    if code != 0:
+        fail("the container did not start")
+        return
+    for _ in range(30):
+        if tcp_ms("127.0.0.1", BOT_API_PORT, timeout=1) is not None:
+            break
+        time.sleep(1)
+    else:
+        fail("the server does not answer on 127.0.0.1:8081; check: docker logs " + BOT_API_CONTAINER)
+        return
+    set_env_values(env_path(), {"ZM_BOT_API_URL": f"http://127.0.0.1:{BOT_API_PORT}",
+                                "ZM_BOT_API_FILES": str(files_dir)})
+    save_panel(values, {"ZM_MAX_MB": "2000"})
+    restart_service()
+    done("local Bot API enabled; web links now work up to 2000 MB")
+    warn("Test with one large upload. If it fails, open Logs and send the error.")
+
+
+def disable_bot_api(menu: Menu, values: dict[str, str]) -> None:
+    if not menu.confirm("Return to the Telegram cloud? Bots reconnect after ~10 minutes"):
+        return
+    subprocess.call(["docker", "rm", "-f", BOT_API_CONTAINER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    set_env_values(env_path(), {"ZM_BOT_API_URL": None, "ZM_BOT_API_FILES": None})
+    save_panel(values, {"ZM_MAX_MB": "20"})
+    marker = data_dir(values) / "bot-api-logged-out.json"
+    marker.unlink(missing_ok=True)
+    restart_service()
+    done("back on the Telegram cloud (web limit 20 MB); bots may need ~10 minutes to reconnect")
 
 
 def replace_token(menu: Menu) -> bool:
     import getpass
     from zikomedia.settings import BOT_TOKEN_RE
-    token = getpass.getpass("  new master bot token (hidden): ").strip()
+    token = getpass.getpass("  > new master bot token (hidden): ").strip()
     if not BOT_TOKEN_RE.fullmatch(token):
-        print(red("  that is not a BotFather token"))
+        fail("that is not a BotFather token")
         return False
     request = urllib.request.Request(f"https://api.telegram.org/bot{token}/getMe")
     try:
         with urllib.request.urlopen(request, timeout=15) as resp:
             me = json.loads(resp.read())
     except (urllib.error.URLError, OSError, ValueError):
-        print(red("  Telegram rejected the token or is unreachable"))
+        fail("Telegram rejected the token or is unreachable")
         return False
     if not me.get("ok"):
-        print(red("  Telegram rejected the token"))
+        fail("Telegram rejected the token")
         return False
     username = me["result"].get("username", "")
     if not menu.confirm(f"Use @{username} as the master bot?"):
         return False
     set_env_values(env_path(), {"ZM_BOT_TOKEN": token})
-    print(green(f"  master bot is now @{username}"))
+    done(f"master bot is now @{username}")
     return True
 
 
-def restart_service() -> int:
-    code = subprocess.call(["systemctl", "restart", SERVICE])
+def restart_service(action: str = "restart") -> int:
+    code = subprocess.call(["systemctl", action, SERVICE])
     time.sleep(2)
-    if service_state() != "active":
-        print(red("  the service did not start; see 'Logs'"))
+    state = service_state()
+    if action != "stop" and state != "active":
+        fail(f"the service is {state}; open 'Logs' to see why")
     return code
+
+
+def service_menu(menu: Menu) -> None:
+    page("Service")
+    choice = menu.choose("Service control", ["Restart", "Stop", "Start", "Status details (systemctl)"])
+    if choice is None:
+        return
+    if choice == 3:
+        subprocess.call(["systemctl", "--no-pager", "status", SERVICE])
+    else:
+        action = ("restart", "stop", "start")[choice]
+        if action == "stop" and not menu.confirm("Stop ZIKO Media? Bots and download links stop working"):
+            return
+        restart_service(action)
+        done(f"service {action}: {service_state()}")
+    menu.pause()
+
+
+BACKUP_KEEP = 14  # oldest archives beyond this count are deleted after a successful backup
+BACKUP_EXCLUDE_DIRS = {"bot-api"}  # the local Bot API's own file cache: large and re-creatable
 
 
 def backup_now(values: dict[str, str]) -> Path | None:
     source = data_dir(values)
     if not source.is_dir():
-        print(red(f"  {source} does not exist"))
+        fail(f"{source} does not exist")
         return None
     BACKUP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     target = BACKUP_DIR / f"ziko-media-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.tar.gz"
@@ -519,61 +796,79 @@ def backup_now(values: dict[str, str]) -> Path | None:
             for item in sorted(source.iterdir()):
                 if item.suffix == ".sqlite3" or item.name.endswith(("-wal", "-shm")):
                     continue
+                if item.name in BACKUP_EXCLUDE_DIRS:
+                    continue
                 tar.add(item, arcname=item.name)
             for snap in sorted(staging.iterdir()):
                 tar.add(snap, arcname=snap.name)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     os.chmod(target, 0o600)
+    for old_backup in sorted(BACKUP_DIR.glob("ziko-media-*.tar.gz"))[:-BACKUP_KEEP]:
+        try:
+            old_backup.unlink()
+        except OSError:
+            pass
     return target
+
+
+MAIN_ITEMS = (
+    "Live dashboard",
+    "Connectivity check     internet, Telegram, public domain",
+    "Files settings         on/off, domain, size, expiry, quota",
+    "Child bots             list, enable, disable",
+    "Server settings        admins, limits, listen address, Caddy, token",
+    "Logs                   live service log",
+    "Service                restart, stop, start",
+    "Backup now             /var/backups/ziko-media",
+    "Update                 latest version, keeps settings and files",
+    "Uninstall",
+)
 
 
 def interactive() -> int:
     menu = Menu()
     while True:
         values = read_env()
+        page("Management panel")
         show_overview(values)
-        choice = menu.choose("ZIKO Media — management", [
-            "Connectivity check (internet, Telegram, public domain)",
-            "Files settings",
-            "Child bots",
-            "Server settings",
-            "Live logs",
-            "Restart the service",
-            "Back up now",
-            "Update to the latest version",
-            "Uninstall",
-        ])
+        choice = menu.choose("Menu", MAIN_ITEMS)
         if choice is None:
+            clear()
             return 0
         if choice == 0:
+            live_dashboard(values)
+        elif choice == 1:
+            page("Connectivity check")
             show_connectivity(values)
             menu.pause()
-        elif choice == 1:
-            files_menu(menu)
         elif choice == 2:
-            bots_menu(menu)
+            files_menu(menu)
         elif choice == 3:
-            server_menu(menu)
+            bots_menu(menu)
         elif choice == 4:
-            print(dim("  Ctrl+C to return"))
+            server_menu(menu)
+        elif choice == 5:
+            page("Logs  (Ctrl+C to return)")
             try:
-                subprocess.call(["journalctl", "-u", SERVICE, "-n", "100", "-f", "--no-pager"])
+                subprocess.call(["journalctl", "-u", SERVICE, "-n", "100", "-f", "--no-pager", "-o", "cat"])
             except KeyboardInterrupt:
                 pass
-        elif choice == 5:
-            restart_service()
-            print(green("  restarted") if service_state() == "active" else "")
         elif choice == 6:
+            service_menu(menu)
+        elif choice == 7:
+            page("Backup")
             target = backup_now(values)
             if target:
-                print(green(f"  {target} ({human(target.stat().st_size)})"))
-                print(dim("  It contains bot-tokens.key: keep it private and off this server."))
+                done(f"{target} ({human(target.stat().st_size)})")
+                warn("it contains bot-tokens.key: keep it private and off this server")
             menu.pause()
-        elif choice == 7:
+        elif choice == 8:
+            page("Update")
             if menu.confirm("Update now? Settings and files are kept"):
                 return subprocess.call(["bash", str(APP_DIR / "install.sh"), "--update"])
-        elif choice == 8:
+        elif choice == 9:
+            page("Uninstall")
             purge = menu.confirm("Also delete ALL files and settings (cannot be undone)?")
             if menu.confirm("Uninstall ZIKO Media now?"):
                 return subprocess.call(["bash", str(APP_DIR / "scripts/uninstall.sh"), *(["--purge"] if purge else [])])
@@ -587,6 +882,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     status = sub.add_parser("status", help="service, settings, storage and usage")
     status.add_argument("--json", action="store_true")
     sub.add_parser("check", help="connectivity: internet, Telegram, public domain")
+    sub.add_parser("dashboard", help="live dashboard (Ctrl+C to exit)")
     logs = sub.add_parser("logs", help="service logs (tokens are redacted)")
     logs.add_argument("-f", "--follow", action="store_true")
     logs.add_argument("-n", "--lines", type=int, default=200)
@@ -615,10 +911,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "status":
         from zikomedia.status import cmd_status
         if not args.json:
-            print(f"ZIKO Media {__version__} — service: {service_state()}")
+            print(f"ZIKO Media {__version__} - service: {service_state()}")
         return cmd_status(values, data_dir(values), as_json=args.json)
     if args.command == "check":
         show_connectivity(values)
+        return 0
+    if args.command == "dashboard":
+        live_dashboard(values)
         return 0
     if args.command == "logs":
         cmd = ["journalctl", "-u", SERVICE, "-n", str(args.lines), "--no-pager"] + (["-f"] if args.follow else [])

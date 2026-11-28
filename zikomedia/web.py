@@ -26,6 +26,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from aiohttp import web
 
 from zikomedia import __version__
+from zikomedia.numbers import is_uint, parse_uint
 from zikomedia.ratelimit import Concurrency, SlidingWindow
 from zikomedia.store import KINDS, FileRecord, NotFound, Session, iso, verify_password
 
@@ -35,8 +36,12 @@ TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
 COOKIE = "ziko_panel"
 GRANT_SECONDS = 15 * 60
 RESUME_SECONDS = 6 * 3600
+BUNDLE_GRANT_SECONDS = 3600  # once one item of a bundle is charged, how long the rest ride free
 PAGE_SIZE = 50
+_PASSWORD_CONCURRENCY = 2  # concurrent scrypt verifications allowed system-wide
 _RANGE = re.compile(r"^bytes=(\d*)-(\d*)$")
+AUTODELETE = ((0, "خاموش"), (30, "۳۰ ثانیه"), (60, "۱ دقیقه"), (300, "۵ دقیقه"), (1800, "۳۰ دقیقه"),
+              (3600, "۱ ساعت"))
 _STATE_HTTP = {"not_found": 404, "revoked": 410, "deleted": 410, "expired": 410, "exhausted": 410,
                "suspended": 403, "missing": 410}
 _STATE_TEXT = {
@@ -102,6 +107,18 @@ def human_size(size: int) -> str:
     return f"{size} B"
 
 
+def quota_line(stored: int, quota_mb: int) -> tuple[int, str]:
+    """(meter percent, text); quota 0 = unlimited."""
+    if not quota_mb:
+        return 0, f"{human_size(stored)} (بدون سقف)"
+    percent = min(100, round(100 * stored / (quota_mb * 1024 * 1024)))
+    return percent, f"{human_size(stored)} از {quota_mb:,} MB ({percent}%)"
+
+
+def size_cap(mb: int) -> str:
+    return "نامحدود (تا سقف تلگرام)" if not mb else f"{mb:,} MB"
+
+
 def short_time(value: str | None) -> str:
     return value.replace("T", " ").removesuffix("Z")[:16] if value else "—"
 
@@ -140,9 +157,21 @@ class FilesWeb:
         cfg = service.config
         self.page_limiter = SlidingWindow(cfg.downloads_per_minute)
         self.password_limiter = SlidingWindow(10, window=600)
+        # A per-link cap alone does not bound total cost: a client can spread attempts across
+        # many different password-protected links. This caps one client's total password checks
+        # regardless of how many links they try, and the semaphore below caps how many scrypt
+        # computations (each briefly CPU- and memory-heavy) run at once across ALL clients, so
+        # this one endpoint cannot starve the shared thread pool that uploads/downloads also use.
+        self.password_ip_limiter = SlidingWindow(30, window=600)
+        self.password_slots = Concurrency(_PASSWORD_CONCURRENCY)
         self.login_limiter = SlidingWindow(20, window=600)
         self.parallel = Concurrency(cfg.max_parallel_downloads)
         self.resume: dict[tuple[int, str], float] = {}
+        # (link_id, client) -> expiry: once one item of a bundle link has been charged against
+        # max_downloads, the SAME client may fetch the OTHER items of that same bundle for free
+        # within this window — otherwise a 5-file bundle with max_downloads=1 would only ever let
+        # one of its files actually be downloaded.
+        self.bundle_grant: dict[tuple[int, str], float] = {}
 
     # ------------------------------------------------------------------ helpers
     def from_proxy(self, remote: str) -> bool:
@@ -173,7 +202,7 @@ class FilesWeb:
 
     def grant_ok(self, link_id: int, grant: str) -> bool:
         expires, _, sig = grant.partition(".")
-        if not expires.isdigit() or int(expires) < time.time():
+        if not is_uint(expires) or int(expires) < time.time():
             return False
         expected = hmac.new(self.svc.config.secret_key, f"{link_id}:{expires}".encode(),
                             hashlib.sha256).hexdigest()[:40]
@@ -205,22 +234,48 @@ class FilesWeb:
         file = view.file
         link = view.link
         assert file is not None and link is not None
-        rows = [("نام", e(file.name)), ("حجم", human_size(file.size)), ("نوع", f"<code>{e(file.mime)}</code>"),
-                ("انقضا", short_time(link.expires_at or file.expires_at) if (link.expires_at or file.expires_at)
-                 else "بدون انقضا")]
+        items = view.items or (file,)
+        expiry = link.expires_at or file.expires_at
+        rows = [("انقضا", short_time(expiry) if expiry else "بدون انقضا")]
+        if len(items) == 1:
+            rows = [("نام", e(file.name)), ("حجم", human_size(file.size)),
+                    ("نوع", f"<code>{e(file.mime)}</code>"), *rows]
+        else:
+            rows = [("تعداد فایل", str(len(items))), ("حجم کل", human_size(sum(i.size for i in items))), *rows]
         if link.max_downloads:
             rows.append(("دانلود باقی‌مانده", str(max(0, link.max_downloads - link.downloads))))
         table = "".join(f"<tr><th>{k}</th><td class=name>{v}</td></tr>" for k, v in rows)
-        error = "<p class=bad>رمز نادرست است.</p>" if request.query.get("e") == "1" else ""
-        if view.password_hash:
-            action = f"<form method=post>{error}<div class=field><label>رمز فایل</label>" \
-                     "<input type=password name=password required maxlength=128 autocomplete=off></div>" \
-                     "<button class=dl type=submit>⬇️ دانلود</button></form>"
-        else:
-            action = f"<a class='btn dl' href='/d/{e(token)}/raw' rel=nofollow>⬇️ دانلود</a>"
+        tg_url = self.svc.telegram_url(link.tenant_id, token)
+        tg_button = (f"<a class='btn dl' href='{e(tg_url)}' rel=nofollow>📥 دریافت در تلگرام</a>" if tg_url else "")
         brand = f"<p class=muted>{e(view.brand_name)}</p>" if view.brand_name else ""
-        return self.public_page(file.name, f"<div class=box>{brand}<h1>📄 {e(file.name)}</h1>"
-                                           f"<table>{table}</table><p></p>{action}</div>")
+        title = file.name if len(items) == 1 else f"{len(items)} فایل"
+        if view.telegram_only:
+            reason = ("برای دریافت این فایل باید در کانال‌های ربات عضو باشید؛ ربات عضویت را بررسی می‌کند."
+                      if any(i.web_downloadable for i in items) else
+                      "این فایل بزرگ است و مستقیم داخل تلگرام تحویل داده می‌شود (بدون محدودیت حجم).")
+            return self.public_page(title, f"<div class=box>{brand}<h1>📄 {e(title)}</h1><table>{table}</table>"
+                                           f"<p class=muted>{e(reason)}</p>"
+                                           f"{tg_button or '<p class=bad>ربات در دسترس نیست.</p>'}</div>")
+        error = "<p class=bad>رمز نادرست است.</p>" if request.query.get("e") == "1" else ""
+        grant = request.query.get("g", "")
+        granted = not view.password_hash or self.grant_ok(link.id, grant)
+        if not granted:
+            action = (f"<form method=post>{error}<div class=field><label>رمز فایل</label>"
+                      "<input type=password name=password required maxlength=128 autocomplete=off></div>"
+                      "<button class=dl type=submit>⬇️ دانلود</button></form>")
+        elif len(items) == 1:
+            suffix = f"?g={e(grant)}" if view.password_hash else ""
+            action = f"<a class='btn dl' href='/d/{e(token)}/raw{suffix}' rel=nofollow>⬇️ دانلود</a>"
+        else:
+            extra = f"&g={e(grant)}" if view.password_hash else ""
+            entries = "".join(
+                f"<tr><td class=name>{e(i.name)}</td><td>{human_size(i.size)}</td>"
+                f"<td><a href='/d/{e(token)}/raw?i={n}{extra}' rel=nofollow>⬇️ دانلود</a></td></tr>"
+                for n, i in enumerate(items))
+            action = f"<table>{entries}</table>"
+        alt = f"<p></p>{tg_button}" if tg_button and granted else ""
+        return self.public_page(title, f"<div class=box>{brand}<h1>📄 {e(title)}</h1>"
+                                       f"<table>{table}</table><p></p>{action}{alt}</div>")
 
     async def password(self, request: web.Request) -> web.StreamResponse:
         token = request.match_info["token"]
@@ -231,12 +286,24 @@ class FilesWeb:
             return self.state_page(view.state)
         if not view.password_hash:
             raise web.HTTPSeeOther(f"/d/{token}/raw")
-        if not self.password_limiter.allow((view.link.id, self.client(request))):
+        client = self.client(request)
+        if not self.password_limiter.allow((view.link.id, client)):
+            raise web.HTTPTooManyRequests(text="Too many attempts; try again in 10 minutes")
+        if not self.password_ip_limiter.allow(client):
             raise web.HTTPTooManyRequests(text="Too many attempts; try again in 10 minutes")
         form = await request.post()
         given = str(form.get("password", ""))[:128]
-        if given and await asyncio.to_thread(verify_password, given, view.password_hash):
-            raise web.HTTPSeeOther(f"/d/{token}/raw?" + urlencode({"g": self.grant(view.link.id)}))
+        ok = False
+        if given:
+            if not self.password_slots.acquire("global"):
+                raise web.HTTPTooManyRequests(text="Server is busy; try again shortly")
+            try:
+                ok = await asyncio.to_thread(verify_password, given, view.password_hash)
+            finally:
+                self.password_slots.release("global")
+        if ok:
+            target = "" if len(view.items) > 1 else "/raw"  # a bundle returns to its file list
+            raise web.HTTPSeeOther(f"/d/{token}{target}?" + urlencode({"g": self.grant(view.link.id)}))
         raise web.HTTPSeeOther(f"/d/{token}?e=1")
 
     async def raw(self, request: web.Request) -> web.StreamResponse:
@@ -250,11 +317,20 @@ class FilesWeb:
         link, file = view.link, view.file
         resume_key = (link.id, client) if link else None
         resumable = bool(resume_key and self.resume.get(resume_key, 0) > time.time())
-        if view.state != "ok" and not (view.state == "exhausted" and resumable):
+        is_bundle = bool(view.items and len(view.items) > 1)
+        bundle_granted = bool(is_bundle and resume_key and self.bundle_grant.get(resume_key, 0) > time.time())
+        if view.state != "ok" and not (view.state == "exhausted" and (resumable or bundle_granted)):
             return self.state_page(view.state)
         assert link is not None and file is not None
         if view.password_hash and not self.grant_ok(link.id, request.query.get("g", "")):
             raise web.HTTPSeeOther(f"/d/{token}")
+        index = request.query.get("i", "0")
+        items = view.items or (file,)
+        if not is_uint(index) or int(index) >= len(items):
+            return self.state_page("not_found")
+        file = items[int(index)]
+        if view.telegram_only or not file.web_downloadable:
+            raise web.HTTPSeeOther(f"/d/{token}")  # the landing page offers delivery in Telegram
         if not self.svc.backend.exists(file.storage_key):
             logger.error("Stored blob missing tenant=%s file=%s", file.tenant_id, file.id)
             return self.state_page("missing")
@@ -278,20 +354,29 @@ class FilesWeb:
             headers["Content-Range"] = f"bytes {start}-{end}/{size}"
         if request.method == "HEAD":
             return web.Response(status=status, headers=headers)
-        # Every request counts as a download, except the continuation (start > 0) of a download
-        # this client already started: the limit cannot be bypassed by re-requesting from byte 0.
+        # Every request counts as a download, except: the continuation (start > 0) of a transfer
+        # this client already started (the limit cannot be bypassed by re-requesting from byte
+        # 0), and — for a bundle link — any item once this client has already been charged once
+        # for this same bundle (otherwise a multi-file bundle would only ever let ONE of its
+        # files be fully downloaded under a small max_downloads).
         if not self.parallel.acquire(client):
             raise web.HTTPTooManyRequests(text="Too many parallel downloads")
         counted = False
-        if start == 0 or not resumable:
-            if not await self.store.start_download(link.id):
+        proceeding = False
+        try:
+            if bundle_granted:
+                pass  # already charged for this bundle; this item rides along for free
+            elif start == 0 or not resumable:
+                if not await self.store.start_download(link.id, file_id=file.id):
+                    return self.state_page("exhausted")
+                counted = True
+            proceeding = True
+        finally:
+            # Covers every early exit (the "exhausted" return above and any exception, including
+            # a cancelled request): the slot is released here unless streaming is about to start,
+            # in which case the later finally block (after the response) releases it instead.
+            if not proceeding:
                 self.parallel.release(client)
-                return self.state_page("exhausted")
-            counted = True
-        self.resume[(link.id, client)] = time.time() + RESUME_SECONDS
-        if len(self.resume) > 100_000:
-            now = time.time()
-            self.resume = {k: v for k, v in self.resume.items() if v > now}
         sent = 0
         response = web.StreamResponse(status=status, headers=headers)
         try:
@@ -306,9 +391,27 @@ class FilesWeb:
         finally:
             self.parallel.release(client)
             complete = sent == end - start + 1
+            # A resume window is only granted when this transfer did NOT finish (the connection
+            # was cut mid-stream): that is the one case an honest client needs to continue without
+            # being charged a second download. A transfer that completed in full has nothing left
+            # to resume, so no window is granted for it — closing the "burn one byte via Range,
+            # then fetch the rest for free" bypass of max_downloads (the free continuation is only
+            # reachable after a complete, uninterrupted response, which this now refuses to grant).
+            if complete:
+                self.resume.pop((link.id, client), None)
+            else:
+                self.resume[(link.id, client)] = time.time() + RESUME_SECONDS
+                if len(self.resume) > 100_000:
+                    now = time.time()
+                    self.resume = {k: v for k, v in self.resume.items() if v > now}
+            if counted and is_bundle:
+                self.bundle_grant[(link.id, client)] = time.time() + BUNDLE_GRANT_SECONDS
+                if len(self.bundle_grant) > 100_000:
+                    now = time.time()
+                    self.bundle_grant = {k: v for k, v in self.bundle_grant.items() if v > now}
             try:
                 await self.store.finish_download(
-                    link=link, client=self.client_tag(request), sent=sent,
+                    link=link, client=self.client_tag(request), sent=sent, file_id=file.id,
                     status=("complete" if complete else "partial") + ("" if counted else "-resume"))
             except Exception:
                 logger.warning("Recording a download failed", exc_info=True)
@@ -326,17 +429,40 @@ class FilesWeb:
         return web.Response(text="ziko-media ok")
 
     # ------------------------------------------------------------------ panel: auth
+    def _invalid_login_page(self) -> web.Response:
+        return self.public_page("ورود ناموفق", "<div class=box><h1>لینک ورود نامعتبر است</h1>"
+                                "<p class=muted>لینک یک‌بار مصرف است و ۱۰ دقیقه اعتبار دارد. "
+                                "در ربات دوباره /panel را بفرستید.</p></div>", status=403)
+
     async def login(self, request: web.Request) -> web.StreamResponse:
+        """Shows a confirmation page without spending the token.
+
+        An automated fetch of this GET URL (a Telegram link-preview bot, a proxy access-log
+        replay, antivirus link scanning) only renders this page; only the POST below, submitted
+        by an actual browser, consumes the one-time token and creates a session.
+        """
         if not self.login_limiter.allow(self.client(request)):
             raise web.HTTPTooManyRequests(text="Too many login attempts")
         token = request.query.get("t", "")
+        if not TOKEN_RE.fullmatch(token) or not await self.store.peek_login_token(token):
+            return self._invalid_login_page()
+        return self.public_page("ورود به پنل", f"""<div class=box><h1>ورود به پنل مدیریت</h1>
+            <p class=muted>برای ورود، همین دکمه را بزنید.</p>
+            <form method=post action='/panel/login'>
+                <input type=hidden name=t value='{e(token)}'>
+                <button class=dl type=submit>ورود</button>
+            </form></div>""")
+
+    async def login_confirm(self, request: web.Request) -> web.StreamResponse:
+        if not self.login_limiter.allow(self.client(request)):
+            raise web.HTTPTooManyRequests(text="Too many login attempts")
+        form = await request.post()
+        token = str(form.get("t", ""))
         result = None
         if TOKEN_RE.fullmatch(token):
             result = await self.store.consume_login_token(token, client=self.client_tag(request))
         if result is None:
-            return self.public_page("ورود ناموفق", "<div class=box><h1>لینک ورود نامعتبر است</h1>"
-                                    "<p class=muted>لینک یک‌بار مصرف است و ۱۰ دقیقه اعتبار دارد. "
-                                    "در ربات دوباره /panel را بفرستید.</p></div>", status=403)
+            return self._invalid_login_page()
         sid, _session = result
         response = web.HTTPSeeOther("/panel/")
         response.set_cookie(COOKIE, sid, max_age=8 * 3600, path="/panel", httponly=True,
@@ -372,7 +498,7 @@ class FilesWeb:
         """The tenant a request may act on. Children are pinned to their own tenant."""
         value = str(raw or "").strip()
         if session.is_master:
-            return int(value) if value.isdigit() else 0
+            return parse_uint(value, 0)
         if value and value != str(session.scope):
             raise web.HTTPForbidden(text="not your tenant")
         return session.scope
@@ -456,14 +582,13 @@ class FilesWeb:
         files = self.svc.for_tenant(tenant)
         usage = await files.usage()
         settings = await files.settings()
-        quota = settings.quota_mb * 1024 * 1024
-        percent = min(100, round(100 * usage["stored"] / quota)) if quota else 0
+        percent, quota_text = quota_line(usage["stored"], settings.quota_mb)
         body = self.cards([
             ("فایل فعال", f"{usage['files']:,}"), ("فضای اشغال‌شده", human_size(usage["stored"])),
             ("دانلودها", f"{usage['downloads']:,}"), ("پهنای باند مصرفی", human_size(usage["bandwidth"])),
             ("کاربران", f"{usage['users']:,}"), ("لینک فعال", f"{usage['links']:,}")])
         body += (f"<h2>سهمیه</h2><div class=box><div class=meter><i class=w{percent}></i></div>"
-                 f"<p class=muted>{human_size(usage['stored'])} از {settings.quota_mb:,} MB ({percent}%)</p>"
+                 f"<p class=muted>{quota_text}</p>"
                  f"<p>وضعیت سرویس: {'<span class=bad>معلق</span>' if settings.suspended else '<span class=ok>فعال</span>'}"
                  f" · آپلود: {'همه' if settings.upload_policy == 'everyone' else 'فقط مالک'}</p></div>")
         recent, _ = await files.list_files(limit=8)
@@ -491,8 +616,8 @@ class FilesWeb:
         session = await self.session(request)
         tenant = self.tenant_of(session, request.query.get("tenant"))
         q = request.query
-        offset = int(q.get("offset", "0")) if q.get("offset", "0").isdigit() else 0
-        uploader = int(q["uploader"]) if q.get("uploader", "").isdigit() else None
+        offset = parse_uint(q.get("offset", "0"), 0)
+        uploader = parse_uint(q.get("uploader", ""))
         records, total = await self.svc.for_tenant(tenant).list_files(
             query=q.get("q", "")[:100], kind=q.get("kind", ""), status=q.get("status", "active"),
             order=q.get("order", "new"), uploader_id=uploader, limit=PAGE_SIZE, offset=offset)
@@ -529,7 +654,7 @@ class FilesWeb:
         tenant = self.tenant_of(session, request.query.get("tenant"))
         files = self.svc.for_tenant(tenant)
         file_id = request.match_info["file_id"]
-        record = await files.get_file(int(file_id), include_deleted=True) if file_id.isdigit() else None
+        record = await files.get_file(int(file_id), include_deleted=True) if is_uint(file_id) else None
         if record is None:
             raise web.HTTPNotFound(text="file not found")
         info = [("نام", e(record.name)), ("حجم", human_size(record.size)), ("MIME", f"<code>{e(record.mime)}</code>"),
@@ -653,11 +778,11 @@ class FilesWeb:
         tenant = self.tenant_of(session, request.query.get("tenant"))
         files = self.svc.for_tenant(tenant)
         usage, settings = await files.usage(), await files.settings()
-        quota = settings.quota_mb * 1024 * 1024
-        percent = min(100, round(100 * usage["stored"] / quota)) if quota else 0
+        percent, quota_text = quota_line(usage["stored"], settings.quota_mb)
         body = (f"<div class=box><h2>سهمیه‌ی این ربات</h2><div class=meter><i class=w{percent}></i></div>"
-                f"<p>{human_size(usage['stored'])} از {settings.quota_mb:,} MB · {usage['files']:,} فایل · "
-                f"حداکثر حجم هر فایل {settings.max_file_mb} MB</p>"
+                f"<p>{quota_text} · {usage['files']:,} فایل · سقف هر فایل: {size_cap(settings.max_file_mb)}</p>"
+                f"<p class=muted>فایل‌های تا {settings.web_limit_mb:,} مگ روی سرور ذخیره می‌شوند و لینک وب دارند؛ "
+                "بزرگ‌ترها فقط داخل تلگرام تحویل داده می‌شوند و فضای سرور مصرف نمی‌کنند.</p>"
                 "<p class=muted>فایل‌های تکراری یک ربات فقط یک‌بار ذخیره می‌شوند؛ فضا به تفکیک هر ربات "
                 "حساب می‌شود و بین ربات‌ها اشتراکی ندارد.</p></div>")
         if session.is_master:
@@ -667,8 +792,9 @@ class FilesWeb:
                      f"<tr><th>Backend</th><td>{e(self.svc.backend.name)}</td></tr>"
                      f"<tr><th>فضای آزاد دیسک</th><td>{human_size(free)}</td></tr>"
                      f"<tr><th>کل فایل‌ها (پس از حذف تکراری)</th><td>{human_size(stats['stored'])}</td></tr>"
-                     f"<tr><th>سقف پیش‌فرض هر ربات</th><td>{self.svc.config.tenant_quota_mb:,} MB</td></tr>"
-                     f"<tr><th>سقف حجم فایل</th><td>{self.svc.config.max_file_mb} MB</td></tr></table></div>")
+                     f"<tr><th>سقف پیش‌فرض هر ربات</th><td>{quota_line(0, self.svc.config.tenant_quota_mb)[1]}</td></tr>"
+                     f"<tr><th>سقف لینک وب</th><td>{self.svc.config.max_file_mb:,} MB"
+                     f"{' (Bot API محلی)' if self.svc.config.bot_api_url else ''}</td></tr></table></div>")
         return self.page(session, "storage", "فضای ذخیره‌سازی", body,
                          tools=await self.selector(session, tenant, "/panel/storage"))
 
@@ -726,19 +852,28 @@ class FilesWeb:
             return f"<select name={name}>" + "".join(
                 f"<option value={k}{' selected' if k == current else ''}>{v}</option>" for k, v in options) + "</select>"
 
+        per_user_quota = s.per_user_quota_mb or ""
         master_only = ""
         if session.is_master:
-            master_only = (f"<div class=field><label>سهمیه‌ی فضا (MB؛ خالی = پیش‌فرض {cfg.tenant_quota_mb})</label>"
-                           f"<input name=quota_mb type=number min=1 value='{s.custom_quota_mb or ''}'></div>")
+            current = "" if s.custom_quota_mb is None else str(s.custom_quota_mb)
+            master_only = (f"<div class=field><label>سهمیه‌ی فضای سرور (MB؛ ۰ = نامحدود؛ خالی = پیش‌فرض "
+                           f"{cfg.tenant_quota_mb})</label>"
+                           f"<input name=quota_mb type=number min=0 value='{current}'></div>")
         body = (f"<form method=post action='/panel/settings' class=box>{self.csrf(session)}"
                 f"<input type=hidden name=tenant value={tenant}>"
                 f"<div class=field><label>سرویس فایل در این ربات</label>"
                 f"{sel('enabled', [('1', 'فعال'), ('0', 'خاموش (رفتار قبلی ربات)')], '1' if s.enabled else '0')}</div>"
                 f"<div class=field><label>چه کسی می‌تواند فایل بفرستد؟</label>"
                 f"{sel('upload_policy', [('owner', 'فقط مالک'), ('everyone', 'همه‌ی کاربران ربات')], s.upload_policy)}</div>"
-                f"<div class=field><label>حداکثر حجم هر فایل (MB؛ حداکثر {cfg.max_file_mb})</label>"
-                f"<input name=max_file_mb type=number min=1 max={cfg.max_file_mb} value='{s.custom_max_file_mb or ''}' "
-                f"placeholder='{cfg.max_file_mb}'></div>"
+                f"<div class=field><label>سقف حجم هر فایل (MB؛ خالی = نامحدود تا سقف تلگرام)</label>"
+                f"<input name=max_file_mb type=number min=0 max=4000 value='{s.custom_max_file_mb or ''}' "
+                f"placeholder='نامحدود'></div>"
+                f"<div class=field><label>ضد کپی (فایل تحویلی در تلگرام قابل فوروارد و ذخیره نباشد)</label>"
+                f"{sel('protect_content', [('0', 'خاموش'), ('1', 'روشن')], '1' if s.protect_content else '0')}</div>"
+                f"<div class=field><label>حذف خودکار فایل تحویلی در تلگرام</label>"
+                f"{sel('autodelete_seconds', [(str(v), t) for v, t in AUTODELETE], str(s.autodelete_seconds))}</div>"
+                f"<div class=field><label>سهمیه‌ی هر کاربر وقتی آپلود برای همه باز است (MB؛ خالی = نامحدود)</label>"
+                f"<input name=per_user_quota_mb type=number min=0 value='{per_user_quota}'></div>"
                 f"<div class=field><label>انقضای پیش‌فرض (روز؛ ۰ = بدون انقضا)</label><input name=default_expiry_days "
                 f"type=number min=0 max={cfg.max_expiry_days} value={s.default_expiry_days}></div>{master_only}"
                 f"<div class=field><label>نام نمایشی (برند) در صفحه‌ی دانلود و پیام ربات</label>"
@@ -803,7 +938,7 @@ class FilesWeb:
         session = await self.session(request)
         data = await self.form(request, session)
         tenant = self.tenant_of(session, data.get("tenant"))
-        ids = [int(v) for v in data.getall("ids", []) if str(v).isdigit()][:500]
+        ids = [int(v) for v in data.getall("ids", []) if is_uint(str(v))][:500]
         if ids:
             await self.svc.delete_files(self.svc.for_tenant(tenant), ids, actor=self.actor(session))
         raise self.back("/panel/files", tenant, f"{len(ids)} فایل حذف شد." if ids else "موردی انتخاب نشده بود.")
@@ -818,9 +953,9 @@ class FilesWeb:
         limit = str(data.get("limit", "")).strip()
         try:
             _link, token = await files.create_link(
-                int(file_id) if file_id.isdigit() else -1, created_by=session.user_id,
-                expires_days=int(days) if days.isdigit() else None,
-                max_downloads=int(limit) if limit.isdigit() else None,
+                int(file_id) if is_uint(file_id) else -1, created_by=session.user_id,
+                expires_days=parse_uint(days),
+                max_downloads=parse_uint(limit),
                 password=str(data.get("password", "")) or None, actor=self.actor(session))
         except NotFound:
             raise web.HTTPNotFound(text="file not found") from None
@@ -837,7 +972,7 @@ class FilesWeb:
         files = self.svc.for_tenant(tenant)
         file_id = request.match_info["file_id"]
         days = str(data.get("days", "")).strip()
-        if not file_id.isdigit() or not days.isdigit():
+        if not is_uint(file_id) or not is_uint(days):
             raise web.HTTPBadRequest(text="invalid input")
         value = min(int(days), self.svc.config.max_expiry_days)
         expires = iso(self.store.clock() + timedelta(days=value)) if value > 0 else None
@@ -850,7 +985,7 @@ class FilesWeb:
         data = await self.form(request, session)
         tenant = self.tenant_of(session, data.get("tenant"))
         link = str(data.get("link", ""))
-        ok = link.isdigit() and await self.svc.for_tenant(tenant).revoke_link(int(link), actor=self.actor(session))
+        ok = is_uint(link) and await self.svc.for_tenant(tenant).revoke_link(int(link), actor=self.actor(session))
         raise self.back("/panel/links", tenant, "لینک باطل شد." if ok else "لینک پیدا نشد.")
 
     async def do_ban(self, request: web.Request) -> web.StreamResponse:
@@ -858,7 +993,7 @@ class FilesWeb:
         data = await self.form(request, session)
         tenant = self.tenant_of(session, data.get("tenant"))
         user = str(data.get("user", ""))
-        if not user.isdigit():
+        if not is_uint(user):
             raise web.HTTPBadRequest(text="invalid user")
         banned = data.get("action") == "ban"
         await self.svc.for_tenant(tenant).set_banned(int(user), banned, actor=self.actor(session))
@@ -873,7 +1008,7 @@ class FilesWeb:
 
         def number(name: str) -> int | None:
             raw = str(data.get(name, "")).strip()
-            return int(raw) if raw.isdigit() else None
+            return parse_uint(raw)
 
         expiry = number("default_expiry_days")
         if expiry is not None:
@@ -882,11 +1017,15 @@ class FilesWeb:
             changes["enabled"] = data.get("enabled") == "1"
             changes["upload_policy"] = "everyone" if data.get("upload_policy") == "everyone" else "owner"
             size = number("max_file_mb")
-            changes["max_file_mb"] = min(size, cfg.max_file_mb) if size else None
+            changes["max_file_mb"] = min(size, 4000) if size else None
+            changes["protect_content"] = data.get("protect_content") == "1"
+            seconds = number("autodelete_seconds") or 0
+            changes["autodelete_seconds"] = seconds if seconds in {v for v, _ in AUTODELETE} else 0
+            changes["per_user_quota_mb"] = number("per_user_quota_mb") or 0
             changes["brand_name"] = str(data.get("brand_name", ""))
             changes["delete_original"] = data.get("delete_original") == "1"
             if session.is_master:
-                changes["quota_mb"] = number("quota_mb") or None
+                changes["quota_mb"] = number("quota_mb")  # None = default, 0 = unlimited
         try:
             await self.svc.for_tenant(tenant).update_settings(self.actor(session), **changes)
         except ValueError as exc:
@@ -901,7 +1040,7 @@ class FilesWeb:
         data = await self.form(request, session)
         bot = str(data.get("bot", ""))
         hook = self.svc.hooks.set_bot_enabled
-        if not bot.isdigit() or hook is None:
+        if not is_uint(bot) or hook is None:
             raise web.HTTPBadRequest(text="invalid bot")
         enable = data.get("enable") == "1"
         await hook(int(bot), enable)
@@ -934,6 +1073,9 @@ class FilesWeb:
         raise response
 
 
+FILES_WEB: web.AppKey[FilesWeb] = web.AppKey("files_web", FilesWeb)
+
+
 @web.middleware
 async def security_headers(request: web.Request, handler: Any) -> web.StreamResponse:
     try:
@@ -951,14 +1093,17 @@ async def security_headers(request: web.Request, handler: Any) -> web.StreamResp
     headers.setdefault("Referrer-Policy", "no-referrer")
     headers.setdefault("X-Frame-Options", "DENY")
     headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+    headers.setdefault("Permissions-Policy",
+                       "geolocation=(), camera=(), microphone=(), payment=(), usb=()")
+    # TLS is terminated by the reverse proxy (Caddy etc.): aiohttp sees plain HTTP either way, so
+    # whether the *public* address is HTTPS comes from configuration, not from this connection.
+    if request.app[FILES_WEB].svc.config.secure_cookies:
+        headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     if request.path.startswith("/panel"):
         headers.setdefault("Cache-Control", "no-store")
     if isinstance(response, web.HTTPException):
         raise response
     return response
-
-
-FILES_WEB: web.AppKey[FilesWeb] = web.AppKey("files_web", FilesWeb)
 
 
 def create_app(service: Any) -> web.Application:
@@ -973,6 +1118,7 @@ def create_app(service: Any) -> web.Application:
     r.add_route("GET", "/d/{token}/raw", w.raw)
     r.add_route("HEAD", "/d/{token}/raw", w.raw)
     r.add_get("/panel/login", w.login)
+    r.add_post("/panel/login", w.login_confirm)
     r.add_get("/panel/signed-out", w.signed_out)
     r.add_get("/panel/", w.overview)
     r.add_get("/panel", w.panel_root)

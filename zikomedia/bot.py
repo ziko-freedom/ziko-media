@@ -7,6 +7,7 @@ Business messages are separate update types and never reach this router: auto-re
 """
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 from typing import Any
@@ -14,13 +15,22 @@ from typing import Any
 from aiogram import F, Router
 from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
-from aiogram.filters import BaseFilter, Command, StateFilter
+from aiogram.filters import BaseFilter, Command, CommandObject, CommandStart, StateFilter
 from aiogram.filters.callback_data import CallbackData
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from zikomedia.delivery import JoinCB, deliver, links_text, telegram_link
 from zikomedia.ingest import IngestError, extract
 from zikomedia.ratelimit import SlidingWindow
-from zikomedia.store import FileRecord
+from zikomedia.store import FileRecord, verify_password
+
+TOKEN_PATTERN = r"^[A-Za-z0-9_-]{20,64}$"
+
+
+class Delivery(StatesGroup):
+    password = State()
 
 logger = logging.getLogger("zikomedia.bot")
 
@@ -75,9 +85,19 @@ class _Allowed(BaseFilter):
         return not self.owners_only and settings.upload_policy == "everyone"
 
 
-def result_text(service: Any, file: FileRecord, token: str, *, deleted_original: bool, brand: str) -> str:
+async def link_urls(service: Any, bot: Any, tenant_id: int, file: FileRecord, token: str) -> tuple[str, str | None]:
+    """(Telegram delivery link, web link or None). The web link exists only for files stored on this
+    server, when the bot has no forced-join channels (membership can only be checked in Telegram)."""
+    me = await bot.me()
+    web = None
+    if file.web_downloadable and not await service.for_tenant(tenant_id).required_channels():
+        web = service.link_url(token)
+    return telegram_link(me.username or "", token), web
+
+
+def result_text(service: Any, file: FileRecord, token: str, *, deleted_original: bool, brand: str,
+                tg_url: str = "", web_url: str | None = None) -> str:
     expiry = file.expires_at.replace("T", " ").removesuffix("Z") + " UTC" if file.expires_at else "بدون انقضا"
-    url = service.link_url(token)
     lines = [
         f"✅ فایل ذخیره شد{(' — ' + html.escape(brand)) if brand else ''}",
         "",
@@ -86,18 +106,25 @@ def result_text(service: Any, file: FileRecord, token: str, *, deleted_original:
         f"🗂 نوع: <code>{html.escape(file.mime)}</code>",
         f"⏳ انقضا: {expiry}",
         "",
-        "🔗 لینک دانلود:",
-        f"<code>{html.escape(url)}</code>",
+        links_text(tg_url=tg_url or service.link_url(token), web_url=web_url),
     ]
+    if file.storage == "telegram":
+        lines += ["", "📦 این فایل بزرگ است و فقط داخل تلگرام تحویل داده می‌شود (بدون محدودیت حجم)."]
     if deleted_original:
         lines += ["", "🧹 پیام اصلی از گفتگو حذف شد؛ فایل همچنان در دسترس است."]
     return "\n".join(lines)
 
 
-def result_keyboard(service: Any, file_id: int, token: str) -> InlineKeyboardMarkup:
+def result_keyboard(service: Any, file_id: int, token: str, *, tg_url: str = "",
+                    web_url: str | None = None) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    if service.config.telegram_url_buttons:
-        rows.append([InlineKeyboardButton(text="⬇️ دانلود", url=service.link_url(token))])
+    buttons = []
+    if tg_url:
+        buttons.append(InlineKeyboardButton(text="📥 دریافت در تلگرام", url=tg_url))
+    if web_url and service.config.telegram_url_buttons:
+        buttons.append(InlineKeyboardButton(text="🌐 دانلود مستقیم", url=web_url))
+    if buttons:
+        rows.append(buttons)
     rows.append([
         InlineKeyboardButton(text="🔁 لینک جدید", callback_data=FilesCB(action="new", file_id=file_id).pack()),
         InlineKeyboardButton(text="🗑 حذف فایل", callback_data=FilesCB(action="ask", file_id=file_id).pack()),
@@ -135,6 +162,75 @@ def create_files_router(provider: Any, *, tenant_id: int, owner_ids: frozenset[i
             return record
         return None
 
+    # ------------------------------------------------------------ delivery (any user)
+    password_tries = SlidingWindow(5, window=600)
+
+    @router.message(CommandStart(deep_link=True, magic=F.args.regexp(TOKEN_PATTERN)))
+    async def on_link(message: Message, command: CommandObject, state: FSMContext, bot: Any) -> None:
+        await state.clear()
+        current = provider()
+        if current is None:
+            await message.answer("⏸ سرویس فایل موقتاً خاموش است. کمی بعد دوباره امتحان کنید.")
+            return
+        user_id = message.from_user.id if message.from_user else 0
+        token = command.args or ""
+        outcome = await deliver(bot, current, tenant_id=tenant_id, chat_id=message.chat.id, user_id=user_id,
+                                token=token)
+        if outcome == "password":
+            await state.set_state(Delivery.password)
+            await state.update_data(token=token)
+
+    @router.message(Delivery.password, Command("cancel"))
+    async def cancel_password(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        await message.answer("✖️ لغو شد.")
+
+    @router.message(Delivery.password, F.text)
+    async def on_password(message: Message, state: FSMContext, bot: Any) -> None:
+        current = provider()
+        token = str((await state.get_data()).get("token", ""))
+        user_id = message.from_user.id if message.from_user else 0
+        try:
+            await message.delete()  # do not leave the password in the chat
+        except (TelegramBadRequest, TelegramForbiddenError):
+            pass
+        if current is None:
+            await state.clear()
+            await message.answer("⏸ سرویس فایل موقتاً خاموش است.")
+            return
+        view = await current.store.resolve_link(token)
+        if view.link is None or not view.password_hash:
+            await state.clear()
+            await deliver(bot, current, tenant_id=tenant_id, chat_id=message.chat.id, user_id=user_id, token=token)
+            return
+        if not password_tries.allow((view.link.id, user_id)):
+            await state.clear()
+            await message.answer("⏳ تلاش‌ها زیاد بود. ۱۰ دقیقه بعد دوباره امتحان کنید.")
+            return
+        if not await asyncio.to_thread(verify_password, (message.text or "")[:128], view.password_hash):
+            await message.answer("❌ رمز نادرست است. دوباره بفرستید یا /cancel.")
+            return
+        await state.clear()
+        await deliver(bot, current, tenant_id=tenant_id, chat_id=message.chat.id, user_id=user_id, token=token,
+                      password_ok=True)
+
+    @router.callback_query(JoinCB.filter())
+    async def on_joined(callback: CallbackQuery, callback_data: JoinCB, state: FSMContext, bot: Any) -> None:
+        current = provider()
+        await _answer(callback)
+        if current is None or not isinstance(callback.message, Message):
+            return
+        try:
+            await callback.message.delete()
+        except (TelegramBadRequest, TelegramForbiddenError):
+            pass
+        outcome = await deliver(bot, current, tenant_id=tenant_id, chat_id=callback.message.chat.id,
+                                user_id=callback.from_user.id, token=callback_data.token)
+        if outcome == "password":
+            await state.set_state(Delivery.password)
+            await state.update_data(token=callback_data.token)
+
+    # ------------------------------------------------------------ uploads
     @router.message(StateFilter(None), MEDIA, uploader)
     async def on_file(message: Message, bot: Any) -> None:
         user_id = message.from_user.id  # type: ignore[union-attr]
@@ -152,7 +248,8 @@ def create_files_router(provider: Any, *, tenant_id: int, owner_ids: frozenset[i
             return
         status = await message.reply("⏳ در حال دریافت و ذخیره‌ی فایل…")
         try:
-            result = await service.ingestor.ingest(bot, store, incoming, uploader_id=user_id)
+            result = await service.ingestor.ingest(bot, store, incoming, uploader_id=user_id,
+                                                   is_owner=user_id in owner_ids)
         except IngestError as exc:
             await _edit(bot, status, ERRORS.get(exc.code, ERRORS["storage"]).format(**exc.info))
             return
@@ -168,9 +265,10 @@ def create_files_router(provider: Any, *, tenant_id: int, owner_ids: frozenset[i
                 deleted = bool(await message.delete())
             except (TelegramBadRequest, TelegramForbiddenError):
                 deleted = False  # older than 48 h or not permitted: the file is stored anyway
+        tg_url, web_url = await link_urls(service, bot, tenant_id, result.file, result.token)
         await _edit(bot, status, result_text(service, result.file, result.token, deleted_original=deleted,
-                                        brand=settings.brand_name),
-                    result_keyboard(service, result.file.id, result.token))
+                                             brand=settings.brand_name, tg_url=tg_url, web_url=web_url),
+                    result_keyboard(service, result.file.id, result.token, tg_url=tg_url, web_url=web_url))
 
     @router.message(Command("files"), uploader)
     async def list_files(message: Message) -> None:
@@ -216,8 +314,9 @@ def create_files_router(provider: Any, *, tenant_id: int, owner_ids: frozenset[i
             _link, token = await files().create_link(record.id, created_by=user_id)
             await _answer(callback, "لینک جدید ساخته شد.")
             if message is not None:
-                await message.answer(f"🔗 لینک جدید برای <b>{html.escape(record.name)}</b>:\n"
-                                     f"<code>{html.escape(service.link_url(token))}</code>",
+                tg_url, web_url = await link_urls(service, bot, tenant_id, record, token)
+                await message.answer(f"🔗 لینک جدید برای <b>{html.escape(record.name)}</b>:\n\n"
+                                     + links_text(tg_url=tg_url, web_url=web_url),
                                      parse_mode=ParseMode.HTML, disable_web_page_preview=True)
         elif callback_data.action == "ask":
             await _answer(callback)

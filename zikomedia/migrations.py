@@ -117,6 +117,70 @@ CREATE TABLE sessions (
 );
 CREATE INDEX ix_sessions_user ON sessions (user_id);
 """),
+    (2, """
+-- Telegram copy of every file (delivery inside Telegram, files above the web limit) and
+-- where its bytes live: 'local' (blob on this server) or 'telegram' (no blob, Telegram only).
+ALTER TABLE files ADD COLUMN tg_file_id TEXT;
+ALTER TABLE files ADD COLUMN storage TEXT NOT NULL DEFAULT 'local';
+-- One link for several files (group upload). Single-file links have no rows here.
+CREATE TABLE link_files (
+    link_id INTEGER NOT NULL,
+    tenant_id INTEGER NOT NULL,
+    file_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (link_id, position)
+);
+CREATE INDEX ix_link_files_file ON link_files (tenant_id, file_id);
+-- tenant_settings is rebuilt: quota_mb 0 = unlimited, max_file_mb NULL/0 = unlimited,
+-- plus copy protection and automatic deletion of delivered files.
+CREATE TABLE tenant_settings_v2 (
+    tenant_id INTEGER PRIMARY KEY CHECK (tenant_id >= 0),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    suspended INTEGER NOT NULL DEFAULT 0 CHECK (suspended IN (0, 1)),
+    upload_policy TEXT NOT NULL DEFAULT 'owner' CHECK (upload_policy IN ('owner', 'everyone')),
+    max_file_mb INTEGER CHECK (max_file_mb IS NULL OR max_file_mb >= 0),
+    default_expiry_days INTEGER CHECK (default_expiry_days IS NULL OR default_expiry_days >= 0),
+    quota_mb INTEGER CHECK (quota_mb IS NULL OR quota_mb >= 0),
+    brand_name TEXT NOT NULL DEFAULT '',
+    delete_original INTEGER NOT NULL DEFAULT 1 CHECK (delete_original IN (0, 1)),
+    protect_content INTEGER NOT NULL DEFAULT 0 CHECK (protect_content IN (0, 1)),
+    autodelete_seconds INTEGER NOT NULL DEFAULT 0 CHECK (autodelete_seconds >= 0),
+    updated_at TEXT NOT NULL
+);
+INSERT INTO tenant_settings_v2 (tenant_id, enabled, suspended, upload_policy, max_file_mb,
+    default_expiry_days, quota_mb, brand_name, delete_original, updated_at)
+    SELECT tenant_id, enabled, suspended, upload_policy, max_file_mb, default_expiry_days, quota_mb,
+           brand_name, delete_original, updated_at FROM tenant_settings;
+DROP TABLE tenant_settings;
+ALTER TABLE tenant_settings_v2 RENAME TO tenant_settings;
+-- Channels a user must join before a file is delivered in Telegram.
+CREATE TABLE required_channels (
+    tenant_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    invite_url TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, chat_id)
+);
+-- Delivered messages to delete later (survives restarts).
+CREATE TABLE scheduled_deletes (
+    id INTEGER PRIMARY KEY,
+    tenant_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    delete_at TEXT NOT NULL
+);
+CREATE INDEX ix_scheduled_deletes_due ON scheduled_deletes (tenant_id, delete_at);
+"""),
+    (3, """
+-- Lookups the hot paths actually run: releasing a blob by id, a bot's own files by uploader
+-- (per-user quota, "my files"), and sweeping expired panel sessions.
+CREATE INDEX ix_files_blob ON files (blob_id);
+CREATE INDEX ix_files_tenant_uploader ON files (tenant_id, uploader_id) WHERE deleted_at IS NULL;
+CREATE INDEX ix_sessions_expires ON sessions (expires_at);
+-- Per-user upload quota in "everyone" bots (bytes, not just the whole bot's quota). 0 = unlimited.
+ALTER TABLE tenant_settings ADD COLUMN per_user_quota_mb INTEGER NOT NULL DEFAULT 0;
+"""),
 )
 
 LATEST = MIGRATIONS[-1][0]

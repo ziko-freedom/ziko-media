@@ -5,10 +5,13 @@
     ZM_BIND               host:port of the built-in HTTP server (default 127.0.0.1:8095)
     ZM_DIR                blob storage directory (default <data dir>/files)
     ZM_BACKEND            storage backend (default and currently only: local)
-    ZM_MAX_MB             global maximum file size in MB (default 20, the Bot API getFile limit)
+    ZM_MAX_MB             web limit in MB: larger files stay in Telegram only (default 20, the public
+                          Bot API getFile limit; up to 2000 with a local Bot API server)
+    ZM_BOT_API_URL        local Bot API server, e.g. http://127.0.0.1:8081 (default: Telegram cloud)
+    ZM_BOT_API_FILES      host directory of the local server's files (default <data dir>/bot-api)
     ZM_DEFAULT_EXPIRY_DAYS  default file lifetime in days, 0 = never (default 30)
     ZM_MAX_EXPIRY_DAYS    upper bound for any expiry a tenant may set (default 365)
-    ZM_TENANT_QUOTA_MB    default storage quota per tenant in MB (default 2048)
+    ZM_TENANT_QUOTA_MB    default server storage per bot in MB, 0 = unlimited (default 2048)
     ZM_UPLOADS_PER_MINUTE uploads per user per minute (default 20)
     ZM_DOWNLOADS_PER_MINUTE  download requests per client IP per minute (default 120)
     ZM_MAX_PARALLEL_DOWNLOADS  concurrent downloads per client IP (default 4)
@@ -23,8 +26,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
+from zikomedia.numbers import is_int, is_uint
 
 TELEGRAM_GETFILE_LIMIT_MB = 20
+LOCAL_BOT_API_LIMIT_MB = 2000
 
 
 class FilesConfigError(ValueError):
@@ -51,6 +56,8 @@ class FilesConfig:
     trusted_proxies: tuple[str, ...] = ("127.0.0.1/32", "::1/128")
     cleanup_seconds: int = 600
     secret_key: bytes = field(default=b"", repr=False)
+    bot_api_url: str = ""
+    bot_api_files: Path | None = None
 
     @property
     def secure_cookies(self) -> bool:
@@ -69,7 +76,7 @@ class FilesConfig:
 
         def integer(name: str, default: int, low: int, high: int) -> int:
             raw = get(name, str(default))
-            if not raw.lstrip("-").isdigit():
+            if not is_int(raw):
                 raise FilesConfigError(f"{name} must be an integer")
             value = int(raw)
             if not low <= value <= high:
@@ -86,12 +93,18 @@ class FilesConfig:
             raise FilesConfigError("ZM_PUBLIC_URL must use https:// for a public host")
         bind = get("ZM_BIND", "127.0.0.1:8095")
         host, sep, port = bind.rpartition(":")
-        if not sep or not port.isdigit() or not host or not 1 <= int(port) <= 65535:
+        if not sep or not is_uint(port) or not host or not 1 <= int(port) <= 65535:
             raise FilesConfigError("ZM_BIND must be host:port")
         backend = get("ZM_BACKEND", "local")
         if backend != "local":
             raise FilesConfigError("ZM_BACKEND: only 'local' is available")
         storage_dir = Path(get("ZM_DIR", str(data_dir / "files"))).expanduser()
+        bot_api_url = get("ZM_BOT_API_URL", "").rstrip("/")
+        if bot_api_url:
+            api = urlsplit(bot_api_url)
+            if api.scheme not in {"http", "https"} or not api.hostname or api.path not in ("", "/"):
+                raise FilesConfigError("ZM_BOT_API_URL must be like http://127.0.0.1:8081")
+        web_cap = LOCAL_BOT_API_LIMIT_MB if bot_api_url else TELEGRAM_GETFILE_LIMIT_MB
         default_expiry = integer("ZM_DEFAULT_EXPIRY_DAYS", 30, 0, 3650)
         max_expiry = integer("ZM_MAX_EXPIRY_DAYS", 365, 1, 3650)
         if default_expiry > max_expiry:
@@ -104,10 +117,12 @@ class FilesConfig:
             storage_dir=storage_dir,
             db_path=data_dir / "files.sqlite3",
             backend=backend,
-            max_file_mb=integer("ZM_MAX_MB", TELEGRAM_GETFILE_LIMIT_MB, 1, 4000),
+            max_file_mb=min(integer("ZM_MAX_MB", web_cap, 1, LOCAL_BOT_API_LIMIT_MB), web_cap),
             default_expiry_days=default_expiry,
             max_expiry_days=max_expiry,
-            tenant_quota_mb=integer("ZM_TENANT_QUOTA_MB", 2048, 1, 10_000_000),
+            tenant_quota_mb=integer("ZM_TENANT_QUOTA_MB", 2048, 0, 10_000_000),
+            bot_api_url=bot_api_url,
+            bot_api_files=Path(get("ZM_BOT_API_FILES", str(data_dir / "bot-api"))).expanduser(),
             uploads_per_minute=integer("ZM_UPLOADS_PER_MINUTE", 20, 1, 1000),
             downloads_per_minute=integer("ZM_DOWNLOADS_PER_MINUTE", 120, 1, 100_000),
             max_parallel_downloads=integer("ZM_MAX_PARALLEL_DOWNLOADS", 4, 1, 100),
