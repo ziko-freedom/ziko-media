@@ -41,3 +41,16 @@ def test_service_has_the_additional_hardening() -> None:
     for directive in ("RestrictNamespaces=true", "ProtectProc=invisible", "MemoryMax=", "TasksMax=",
                       "SystemCallFilter=~@privileged"):
         assert directive in unit, directive
+
+
+def test_installer_supports_rollback() -> None:
+    """install.sh --update must record the pre-update commit, and --rollback (plus an automatic
+    rollback when a just-updated service fails to start) must be able to use it -- a real
+    git/systemctl round trip needs root and is not exercised here, but every piece this depends
+    on (the flag, the recorded commit file, the reset command) must be present and wired up."""
+    text = (ROOT / "install.sh").read_text(encoding="utf-8")
+    assert '--rollback' in text
+    assert "PRE_UPDATE_COMMIT_FILE" in text
+    assert 'git -C "$APP_DIR" rev-parse HEAD >"$PRE_UPDATE_COMMIT_FILE"' in text
+    assert text.count('git -C "$APP_DIR" reset --quiet --hard') >= 3  # update, rollback, auto-rollback
+    assert "rolling back the code automatically" in text

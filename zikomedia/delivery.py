@@ -15,7 +15,7 @@ from typing import Any
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters.callback_data import CallbackData
-from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from zikomedia.store import FileRecord
 
@@ -88,7 +88,9 @@ async def send_item(bot: Any, service: Any, chat_id: int, file: FileRecord, *, p
     source: Any = file.tg_file_id
     if not source:  # files stored before Telegram copies were kept
         method, argument = SENDERS["document"]
-        source = FSInputFile(service.backend.path_for(file.storage_key), filename=file.name)
+        # Through the backend's own telegram_input(), not a local path built here: a non-local
+        # backend (if one is ever added) decides for itself how to hand Telegram a readable file.
+        source = service.backend.telegram_input(file.storage_key, file.name)
     kwargs: dict[str, Any] = {"chat_id": chat_id, argument: source, "protect_content": protect}
     if method != "send_video_note":
         kwargs["caption"] = file.name[:1000]

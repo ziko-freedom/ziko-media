@@ -15,6 +15,8 @@ APP_USER=ziko-media
 SERVICE=ziko-media
 UPDATE=0
 [[ "${1:-}" == "--update" ]] && UPDATE=1
+ROLLBACK=0
+[[ "${1:-}" == "--rollback" ]] && ROLLBACK=1
 
 c() { printf '\033[%sm%s\033[0m\n' "$1" "$2"; }
 step() { c "1;36" "==> $*"; }
@@ -22,6 +24,33 @@ ok() { c 32 "    $*"; }
 die() { c 31 "error: $*" >&2; exit 1; }
 
 [[ $EUID -eq 0 ]] || die "run as root: curl -fsSL .../install.sh | sudo bash"
+
+# --rollback: a separate, minimal path back to the code version recorded by the LAST --update
+# (see PRE_UPDATE_COMMIT_FILE below). Keeps settings and data untouched; only moves the code and
+# reinstalls dependencies for that commit, then restarts the service.
+PRE_UPDATE_COMMIT_FILE="$DATA_DIR/pre-update-commit.txt"
+if [[ "$ROLLBACK" -eq 1 ]]; then
+  [[ -f "$PRE_UPDATE_COMMIT_FILE" ]] || die "no pre-update commit was recorded (run --update at least once first)"
+  [[ -d "$APP_DIR/.git" ]] || die "$APP_DIR is not a git checkout; cannot roll back"
+  target_sha="$(cat "$PRE_UPDATE_COMMIT_FILE")"
+  step "Rolling back code to $target_sha"
+  git -C "$APP_DIR" reset --quiet --hard "$target_sha"
+  chmod -R go-w "$APP_DIR"
+  ok "version $(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$APP_DIR/zikomedia/__init__.py"), commit $(git -C "$APP_DIR" rev-parse --short HEAD)"
+  step "Python environment"
+  "$APP_DIR/.venv/bin/python" -m pip install --disable-pip-version-check -q --upgrade -r "$APP_DIR/requirements.txt"
+  ok "dependencies installed"
+  step "Service"
+  systemctl restart "$SERVICE"
+  sleep 4
+  if systemctl is-active --quiet "$SERVICE"; then
+    ok "rolled back to $target_sha and running"
+  else
+    journalctl -u "$SERVICE" -n 30 --no-pager || true
+    die "the service did not start after rollback (log above); the data directory was not touched"
+  fi
+  exit 0
+fi
 TTY=/dev/tty
 if [[ "$UPDATE" -eq 0 && ! -r "$TTY" ]]; then
   die "an interactive terminal is required (or use --update on an existing installation)"
@@ -54,6 +83,10 @@ ok "user $APP_USER, data $DATA_DIR, config $CONF_DIR"
 
 step "Code -> $APP_DIR ($BRANCH)"
 if [[ -d "$APP_DIR/.git" ]]; then
+  if [[ "$UPDATE" -eq 1 ]]; then
+    # So "install.sh --rollback" has something to go back to if THIS update turns out bad.
+    git -C "$APP_DIR" rev-parse HEAD >"$PRE_UPDATE_COMMIT_FILE"
+  fi
   git -C "$APP_DIR" fetch --quiet origin "$BRANCH"
   git -C "$APP_DIR" reset --quiet --hard "origin/$BRANCH"
 elif [[ -e "$APP_DIR" ]]; then
@@ -138,6 +171,23 @@ systemctl restart "$SERVICE"
 sleep 4
 if systemctl is-active --quiet "$SERVICE"; then
   ok "ziko-media is running"
+elif [[ "$UPDATE" -eq 1 && -f "$PRE_UPDATE_COMMIT_FILE" ]]; then
+  # This update made the service unable to start: automatically undo it rather than leaving a
+  # dead service for someone to notice later. Settings and data are never touched by this.
+  journalctl -u "$SERVICE" -n 30 --no-pager || true
+  c 33 "    the updated service did not start; rolling back the code automatically"
+  rollback_sha="$(cat "$PRE_UPDATE_COMMIT_FILE")"
+  git -C "$APP_DIR" reset --quiet --hard "$rollback_sha"
+  chmod -R go-w "$APP_DIR"
+  "$APP_DIR/.venv/bin/python" -m pip install --disable-pip-version-check -q --upgrade -r "$APP_DIR/requirements.txt"
+  systemctl restart "$SERVICE"
+  sleep 4
+  if systemctl is-active --quiet "$SERVICE"; then
+    die "the update failed to start; automatically rolled back to $rollback_sha, which is running again"
+  else
+    journalctl -u "$SERVICE" -n 30 --no-pager || true
+    die "the update failed to start, AND the automatic rollback to $rollback_sha also did not start; check the log above"
+  fi
 else
   journalctl -u "$SERVICE" -n 30 --no-pager || true
   die "the service did not start (log above)"

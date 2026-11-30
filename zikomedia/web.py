@@ -18,6 +18,7 @@ import hmac
 import html
 import logging
 import re
+import secrets
 import time
 from datetime import timedelta
 from typing import Any
@@ -34,6 +35,7 @@ logger = logging.getLogger("zikomedia.web")
 e = html.escape
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
 COOKIE = "ziko_panel"
+COOKIE_GRANT = "ziko_grant"  # path-scoped to /d/<token>, so distinct links never collide
 GRANT_SECONDS = 15 * 60
 RESUME_SECONDS = 6 * 3600
 BUNDLE_GRANT_SECONDS = 3600  # once one item of a bundle is charged, how long the rest ride free
@@ -167,6 +169,11 @@ class FilesWeb:
         self.login_limiter = SlidingWindow(20, window=600)
         self.parallel = Concurrency(cfg.max_parallel_downloads)
         self.resume: dict[tuple[int, str], float] = {}
+        # One-time reveal of a just-created link's full URL (it is shown nowhere else — only the
+        # hash is stored). Keyed by a random nonce in the redirect, popped (not just read) on the
+        # next GET, so refreshing that page never re-shows it and resubmitting the create-link
+        # form (the actual Post/Redirect/Get fix) never creates a second link.
+        self.link_reveal: dict[str, tuple[float, str]] = {}
         # (link_id, client) -> expiry: once one item of a bundle link has been charged against
         # max_downloads, the SAME client may fetch the OTHER items of that same bundle for free
         # within this window — otherwise a 5-file bundle with max_downloads=1 would only ever let
@@ -207,6 +214,21 @@ class FilesWeb:
         expected = hmac.new(self.svc.config.secret_key, f"{link_id}:{expires}".encode(),
                             hashlib.sha256).hexdigest()[:40]
         return hmac.compare_digest(expected, sig)
+
+    REVEAL_SECONDS = 120
+
+    def store_reveal(self, html: str) -> str:
+        nonce = secrets.token_urlsafe(16)
+        if len(self.link_reveal) > 10_000:  # bound memory under abuse; expired entries first
+            now = time.time()
+            self.link_reveal = {k: v for k, v in self.link_reveal.items() if v[0] > now}
+        self.link_reveal[nonce] = (time.time() + self.REVEAL_SECONDS, html)
+        return nonce
+
+    def pop_reveal(self, nonce: str) -> str | None:
+        """Consumes the entry: a second call (page refresh, back button) returns None."""
+        expires, html = self.link_reveal.pop(nonce, (0, None))
+        return html if expires > time.time() else None
 
     def public_page(self, title: str, body: str, *, status: int = 200) -> web.Response:
         doc = (f"<!doctype html><html lang=fa dir=rtl><head><meta charset=utf-8>"
@@ -257,20 +279,19 @@ class FilesWeb:
                                            f"<p class=muted>{e(reason)}</p>"
                                            f"{tg_button or '<p class=bad>ربات در دسترس نیست.</p>'}</div>")
         error = "<p class=bad>رمز نادرست است.</p>" if request.query.get("e") == "1" else ""
-        grant = request.query.get("g", "")
-        granted = not view.password_hash or self.grant_ok(link.id, grant)
+        granted = not view.password_hash or self.grant_ok(link.id, request.cookies.get(COOKIE_GRANT, ""))
         if not granted:
             action = (f"<form method=post>{error}<div class=field><label>رمز فایل</label>"
                       "<input type=password name=password required maxlength=128 autocomplete=off></div>"
                       "<button class=dl type=submit>⬇️ دانلود</button></form>")
         elif len(items) == 1:
-            suffix = f"?g={e(grant)}" if view.password_hash else ""
-            action = f"<a class='btn dl' href='/d/{e(token)}/raw{suffix}' rel=nofollow>⬇️ دانلود</a>"
+            # The grant travels only as the cookie set by password(); it never needs to appear in
+            # this URL, so this link is clean even for a password-protected single-file download.
+            action = f"<a class='btn dl' href='/d/{e(token)}/raw' rel=nofollow>⬇️ دانلود</a>"
         else:
-            extra = f"&g={e(grant)}" if view.password_hash else ""
             entries = "".join(
                 f"<tr><td class=name>{e(i.name)}</td><td>{human_size(i.size)}</td>"
-                f"<td><a href='/d/{e(token)}/raw?i={n}{extra}' rel=nofollow>⬇️ دانلود</a></td></tr>"
+                f"<td><a href='/d/{e(token)}/raw?i={n}' rel=nofollow>⬇️ دانلود</a></td></tr>"
                 for n, i in enumerate(items))
             action = f"<table>{entries}</table>"
         alt = f"<p></p>{tg_button}" if tg_button and granted else ""
@@ -303,7 +324,14 @@ class FilesWeb:
                 self.password_slots.release("global")
         if ok:
             target = "" if len(view.items) > 1 else "/raw"  # a bundle returns to its file list
-            raise web.HTTPSeeOther(f"/d/{token}{target}?" + urlencode({"g": self.grant(view.link.id)}))
+            # The grant now lives only in an HttpOnly cookie scoped to this one link's path, never
+            # in the URL: a URL carrying a capability token can end up in browser history, a proxy
+            # access log, or a chat/link-preview fetch; a cookie sent only by the browser does not.
+            response = web.HTTPSeeOther(f"/d/{token}{target}")
+            response.set_cookie(COOKIE_GRANT, self.grant(view.link.id), max_age=GRANT_SECONDS,
+                               path=f"/d/{token}", httponly=True,
+                               secure=self.svc.config.secure_cookies, samesite="Lax")
+            raise response
         raise web.HTTPSeeOther(f"/d/{token}?e=1")
 
     async def raw(self, request: web.Request) -> web.StreamResponse:
@@ -322,7 +350,7 @@ class FilesWeb:
         if view.state != "ok" and not (view.state == "exhausted" and (resumable or bundle_granted)):
             return self.state_page(view.state)
         assert link is not None and file is not None
-        if view.password_hash and not self.grant_ok(link.id, request.query.get("g", "")):
+        if view.password_hash and not self.grant_ok(link.id, request.cookies.get(COOKIE_GRANT, "")):
             raise web.HTTPSeeOther(f"/d/{token}")
         index = request.query.get("i", "0")
         items = view.items or (file,)
@@ -427,6 +455,39 @@ class FilesWeb:
     async def health(self, _request: web.Request) -> web.Response:
         # Identifies this server, so the setup panel can tell it apart from another proxy target.
         return web.Response(text="ziko-media ok")
+
+    async def health_json(self, _request: web.Request) -> web.Response:
+        """Machine-readable health, with no session/CSRF required: an external uptime monitor
+        (UptimeRobot and the like) or the operator's own CLI needs this reachable without a
+        one-time Telegram login link. Deliberately reports no secrets and no per-tenant detail."""
+        import json as _json
+
+        from zikomedia import __version__
+
+        db_ok = True
+        try:
+            await self.store._fetchone("SELECT 1")  # noqa: SLF001 - a trivial liveness probe
+        except Exception:
+            db_ok = False
+        try:
+            _used, free = self.svc.backend.disk_usage()
+            disk_free_mb = free // (1024 * 1024)
+        except Exception:
+            disk_free_mb = -1
+        disk_ok = disk_free_mb < 0 or disk_free_mb >= 256  # same margin LocalBackend itself enforces
+        bots = await self.bots()
+        body = {
+            "status": "ok" if db_ok and disk_ok else "degraded",
+            "version": __version__,
+            "files_enabled": True,
+            "db_ok": db_ok,
+            "disk_ok": disk_ok,
+            "disk_free_mb": disk_free_mb,
+            "bots_total": len(bots),
+            "bots_enabled": sum(1 for b in bots if b["enabled"]),
+        }
+        return web.json_response(body, status=200 if body["status"] == "ok" else 503,
+                                 dumps=lambda v: _json.dumps(v, ensure_ascii=False))
 
     # ------------------------------------------------------------------ panel: auth
     def _invalid_login_page(self) -> web.Response:
@@ -654,6 +715,9 @@ class FilesWeb:
         tenant = self.tenant_of(session, request.query.get("tenant"))
         files = self.svc.for_tenant(tenant)
         file_id = request.match_info["file_id"]
+        if not flash:
+            reveal = request.query.get("reveal", "")
+            flash = (reveal and self.pop_reveal(reveal)) or e(request.query.get("done", ""))
         record = await files.get_file(int(file_id), include_deleted=True) if is_uint(file_id) else None
         if record is None:
             raise web.HTTPNotFound(text="file not found")
@@ -960,10 +1024,13 @@ class FilesWeb:
         except NotFound:
             raise web.HTTPNotFound(text="file not found") from None
         except ValueError as exc:
-            return await self.file_detail(request, flash=f"<span class=bad>{e(str(exc))}</span>")
+            raise self.back(f"/panel/files/{file_id}", tenant, f"خطا: {exc}") from None
         url = self.svc.link_url(token)
-        return await self.file_detail(
-            request, flash=f"✅ لینک ساخته شد (فقط همین یک‌بار نمایش داده می‌شود):<br><code>{e(url)}</code>")
+        nonce = self.store_reveal(
+            f"✅ لینک ساخته شد (فقط همین یک‌بار نمایش داده می‌شود):<br><code>{e(url)}</code>")
+        # Redirect (not a direct 200 render): refreshing the resulting page, or the browser
+        # resubmitting this POST after a back-button, can no longer create a second link.
+        raise web.HTTPSeeOther(f"/panel/files/{file_id}?" + urlencode({"tenant": tenant, "reveal": nonce}))
 
     async def do_expiry(self, request: web.Request) -> web.StreamResponse:
         session = await self.session(request)
@@ -1112,6 +1179,7 @@ def create_app(service: Any) -> web.Application:
     app[FILES_WEB] = w
     r = app.router
     r.add_get("/healthz", w.health)
+    r.add_get("/panel/health", w.health_json)
     r.add_get("/static/app.css", w.css)
     r.add_get("/d/{token}", w.landing, allow_head=False)
     r.add_post("/d/{token}", w.password)

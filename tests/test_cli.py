@@ -4,6 +4,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from zikomedia import cli
 
 
@@ -127,3 +129,69 @@ def test_domain_validation_matches_the_bot() -> None:
 
 def test_box_pads_coloured_lines() -> None:
     assert cli.visible("\033[32mok\033[0m") == 2
+
+
+def _write(path: Path, data: bytes = b"x") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def test_backup_excludes_bot_api_cache_and_can_be_restored(tmp_path: Path, monkeypatch: object) -> None:
+    monkeypatch.setattr(cli, "BACKUP_DIR", tmp_path / "backups")  # type: ignore[attr-defined]
+    live = tmp_path / "live"
+    _write(live / "bot-tokens.key", b"secret-key-bytes")
+    _write(live / "notes.txt", b"settings")
+    _write(live / "bot-api" / "cache.bin", b"x" * 1000)  # must be excluded: large, re-creatable
+    values = {"ZM_DATA_DIR": str(live)}
+
+    target = cli.backup_now(values)
+    assert target is not None and target.is_file()
+    import tarfile
+    with tarfile.open(target) as tar:
+        names = tar.getnames()
+    assert "bot-tokens.key" in names and "notes.txt" in names
+    assert not any("bot-api" in n for n in names)
+
+    extracted = tmp_path / "extracted"
+    cli.restore_backup(target, extracted)
+    assert (extracted / "bot-tokens.key").read_bytes() == b"secret-key-bytes"
+    assert (extracted / "notes.txt").read_bytes() == b"settings"
+
+
+def test_restore_over_live_data_keeps_a_safety_copy(tmp_path: Path, monkeypatch: object) -> None:
+    monkeypatch.setattr(cli, "BACKUP_DIR", tmp_path / "backups")  # type: ignore[attr-defined]
+    live = tmp_path / "live"
+    _write(live / "notes.txt", b"original")
+    values = {"ZM_DATA_DIR": str(live)}
+    target = cli.backup_now(values)
+    assert target is not None
+
+    (live / "notes.txt").write_bytes(b"drifted after the backup")
+
+    safety = cli.restore_backup_over_live_data(values, target)
+    assert (live / "notes.txt").read_bytes() == b"original"  # restored
+    assert (safety / "notes.txt").read_bytes() == b"drifted after the backup"  # nothing lost
+
+
+def test_restore_refuses_a_path_traversal_archive(tmp_path: Path) -> None:
+    import io
+    import tarfile
+    evil = tmp_path / "evil.tar.gz"
+    with tarfile.open(evil, "w:gz") as tar:
+        data = b"pwned"
+        info = tarfile.TarInfo(name="../../etc/passwd")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    with pytest.raises(cli.StorageRestoreError):
+        cli.restore_backup(evil, tmp_path / "target")
+
+
+def test_pre_update_backup_is_findable_outside_the_normal_rotation(tmp_path: Path, monkeypatch: object) -> None:
+    monkeypatch.setattr(cli, "BACKUP_DIR", tmp_path / "backups")  # type: ignore[attr-defined]
+    live = tmp_path / "live"
+    _write(live / "notes.txt", b"v1")
+    values = {"ZM_DATA_DIR": str(live)}
+    assert cli.latest_pre_update_backup() is None
+    pre = cli.pre_update_backup(values)
+    assert pre is not None and pre.is_file()
+    assert cli.latest_pre_update_backup() == pre

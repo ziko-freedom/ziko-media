@@ -147,7 +147,41 @@ async def test_an_interrupted_transfer_can_still_resume_without_a_second_charge(
         await svc.store.close()
 
 
+async def test_link_creation_redirects_and_reveals_the_url_only_once(tmp_path: Path) -> None:
+    """Post/Redirect/Get: creating a link must redirect (not render 200 directly), and the full
+    URL -- shown nowhere else, since only its hash is stored -- must disappear after one view, so
+    refreshing the result page never re-shows it and a browser replaying the POST after a
+    back-button never silently creates a second link."""
+    svc, client, _ = await client_for(tmp_path)
+    file = await store_blob(svc, 101, DATA)
+    try:
+        csrf = await login(svc, client, user_id=7, tenant_id=101)
+        resp = await client.post(f"/panel/files/{file.id}/link",
+                                 data={"csrf": csrf, "days": "3", "limit": "5", "password": ""},
+                                 allow_redirects=False)
+        assert resp.status == 303
+        location = resp.headers["Location"]
+        assert "reveal=" in location
+
+        first = await client.get(location)
+        first_body = await first.text()
+        assert "/d/" in first_body
+
+        second = await client.get(location)
+        second_body = await second.text()
+        assert "/d/" not in second_body or "لینک ساخته شد" not in second_body
+
+        links = await svc.for_tenant(101).list_links(file_id=file.id)
+        assert len(links) == 1  # only the one POST created a link; refreshing did not add another
+    finally:
+        await client.close()
+        await svc.store.close()
+
+
 async def test_password_flow(tmp_path: Path) -> None:
+    """The grant lives only in an HttpOnly cookie scoped to this link's own path, never in a URL
+    (not in the redirect Location, not on the download link) -- so it cannot leak through browser
+    history, a proxy access log, or a link-preview fetch of a shared URL."""
     svc, client, _ = await client_for(tmp_path)
     file = await store_blob(svc, 101, DATA)
     _link, token = await svc.for_tenant(101).create_link(file.id, created_by=7, password="pass1234")
@@ -157,11 +191,22 @@ async def test_password_flow(tmp_path: Path) -> None:
         wrong = await client.post(f"/d/{token}", data={"password": "nope"}, allow_redirects=False)
         assert wrong.headers["Location"].endswith("?e=1")
         good = await client.post(f"/d/{token}", data={"password": "pass1234"}, allow_redirects=False)
+        assert good.status == 303
         location = good.headers["Location"]
-        assert good.status == 303 and "?g=" in location
+        assert location == f"/d/{token}/raw" and "g=" not in location  # nothing capability-like in the URL
+        set_cookie = good.headers["Set-Cookie"]
+        assert "ziko_grant" in set_cookie and "HttpOnly" in set_cookie and f"Path=/d/{token}" in set_cookie
+        # the cookie is sent automatically on the next request (same client/cookie jar)
         assert await (await client.get(location)).read() == DATA
-        forged = location.rsplit(".", 1)[0] + ".deadbeef"
-        assert (await client.get(forged, allow_redirects=False)).status == 303
+        # the landing page's own download link also carries no grant in the URL (check the
+        # exact link href, not a bare "g=" substring -- "lang=fa" in the page's own <html> tag
+        # would otherwise make that a false positive)
+        page = await (await client.get(f"/d/{token}")).text()
+        assert f"href='/d/{token}/raw' rel=nofollow" in page
+        # a client without the cookie (e.g. a fresh browser session) is refused
+        client.session.cookie_jar.clear()
+        refused = await client.get(f"/d/{token}/raw", allow_redirects=False)
+        assert refused.status == 303 and refused.headers["Location"] == f"/d/{token}"
     finally:
         await client.close()
         await svc.store.close()
@@ -201,6 +246,23 @@ async def test_password_verification_concurrency_is_bounded(tmp_path: Path) -> N
     finally:
         web_app.password_slots.release("global")
         web_app.password_slots.release("global")
+        await client.close()
+        await svc.store.close()
+
+
+async def test_health_endpoint_needs_no_login(tmp_path: Path) -> None:
+    """An external uptime monitor, or the operator's own tooling, must reach this without a
+    one-time Telegram login link -- that is the whole point of a health endpoint."""
+    svc, client, _ = await client_for(tmp_path)
+    try:
+        resp = await client.get("/panel/health")
+        assert resp.status == 200
+        body = await resp.json()
+        assert body["status"] == "ok"
+        assert body["db_ok"] is True and body["disk_ok"] is True
+        assert body["bots_total"] == 1 and body["bots_enabled"] == 1  # the fixture's one fake bot
+        assert "version" in body
+    finally:
         await client.close()
         await svc.store.close()
 

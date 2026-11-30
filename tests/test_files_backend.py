@@ -8,13 +8,31 @@ from pathlib import Path
 
 import pytest
 
-from zikomedia.backend import LocalBackend, StorageError, TooLarge
+from zikomedia.backend import LocalBackend, StorageBackend, StorageError, TooLarge
 
 
 def backend(tmp: Path) -> LocalBackend:
     b = LocalBackend(tmp / "files")
     b.initialize()
     return b
+
+
+def test_local_backend_satisfies_the_storage_backend_protocol(tmp_path: Path) -> None:
+    """Any future backend (S3, R2, MinIO) is expected to satisfy this same shape; this pins that
+    the current implementation genuinely does, not just that it happens to have similar names."""
+    assert isinstance(backend(tmp_path), StorageBackend)
+
+
+def test_telegram_input_wraps_the_stored_file_for_sending(tmp_path: Path) -> None:
+    pytest.importorskip("aiogram")
+    from aiogram.types import FSInputFile
+    b = backend(tmp_path)
+    w = b.new_writer(100)
+    w.write(b"hello")
+    key, _existed = b.commit(w, 7)
+    source = b.telegram_input(key, "report.pdf")
+    assert isinstance(source, FSInputFile)
+    assert source.filename == "report.pdf"
 
 
 def test_commit_is_content_addressed_per_tenant(tmp_path: Path) -> None:

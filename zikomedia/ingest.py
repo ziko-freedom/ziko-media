@@ -9,7 +9,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
-from zikomedia.backend import LocalBackend, StorageError, TooLarge
+from zikomedia.backend import StorageBackend, StorageError, TooLarge
 from zikomedia.store import FileRecord, TenantFiles
 
 logger = logging.getLogger("zikomedia.ingest")
@@ -106,7 +106,7 @@ def extract(message: Any) -> Incoming | None:
 class Ingestor:
     """Downloads from Telegram (streamed) into the backend and records file + link."""
 
-    def __init__(self, backend: LocalBackend, *, max_parallel: int = 4) -> None:
+    def __init__(self, backend: StorageBackend, *, max_parallel: int = 4) -> None:
         self.backend = backend
         self._slots = asyncio.Semaphore(max_parallel)
         # Held while a blob is committed and recorded, and while unreferenced blobs are removed:

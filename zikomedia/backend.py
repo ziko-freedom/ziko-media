@@ -24,6 +24,7 @@ import shutil
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
 
 CHUNK = 1024 * 1024  # a larger chunk means far fewer asyncio.to_thread() round-trips per file
 _KEY = re.compile(r"^t(\d{1,20})/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{64})$")
@@ -80,6 +81,42 @@ class BlobWriter:
             self.path.unlink()
         except FileNotFoundError:
             pass
+
+
+@runtime_checkable
+class StorageBackend(Protocol):
+    """What the rest of the app needs from a storage backend -- deliberately small, so adding a
+    new backend (S3, R2, MinIO) means implementing this shape, not reading every call site.
+
+    ``LocalBackend`` below is the only implementation today. A cloud backend's ``key_for`` does
+    not need to produce a filesystem-safe path (object keys are just strings), but should stay
+    content-addressed (derived from tenant_id + sha256) to keep deduplication working the same
+    way; its ``sweep_incoming`` can be a no-op if the backend has no local partial-upload leftovers
+    to clean up (e.g. an S3 multipart upload expires on its own via a bucket lifecycle rule).
+
+    One real limitation this interface does not hide: ``telegram_input`` exists because sending a
+    file natively through a bot (zikomedia/delivery.py) needs something aiogram can read from --
+    a local path (``FSInputFile``) for ``LocalBackend``, but a cloud backend has no local path at
+    all. Implementing this for a cloud backend means either a presigned URL (``URLInputFile`` --
+    only works if the object is publicly/temporarily fetchable) or streaming the object through
+    this server to Telegram (defeats the point of not holding the bytes locally). Any S3-family
+    backend built on this Protocol must decide this explicitly; it is not solved generically here.
+    """
+
+    name: str
+
+    def initialize(self) -> None: ...
+    def key_for(self, tenant_id: int, sha256: str) -> str: ...
+    def new_writer(self, limit: int) -> "BlobWriter": ...
+    def has_room_for(self, size: int) -> bool: ...
+    def commit(self, writer: "BlobWriter", tenant_id: int) -> tuple[str, bool]: ...
+    def exists(self, key: str) -> bool: ...
+    def size(self, key: str) -> int: ...
+    def delete(self, key: str) -> bool: ...
+    def read(self, key: str, start: int = 0, end: int | None = None) -> AsyncIterator[bytes]: ...
+    def sweep_incoming(self, older_than_seconds: float = 86400) -> int: ...
+    def disk_usage(self) -> tuple[int, int]: ...
+    def telegram_input(self, key: str, name: str) -> Any: ...
 
 
 class LocalBackend:
@@ -201,3 +238,12 @@ class LocalBackend:
         import shutil
         usage = shutil.disk_usage(self.root)
         return usage.used, usage.free
+
+    def telegram_input(self, key: str, name: str) -> Any:
+        """An aiogram input-file object for ``bot.send_document``/etc.
+
+        Imported lazily so this module (and every test of it) stays usable without aiogram
+        installed -- only code that actually delivers a file through a bot needs aiogram.
+        """
+        from aiogram.types import FSInputFile
+        return FSInputFile(self.path_for(key), filename=name)

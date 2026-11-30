@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from aiogram import Bot, Dispatcher
@@ -23,15 +24,21 @@ class TokenMismatch(RuntimeError):
     """The stored token now belongs to another bot."""
 
 
+CRASH_ALERT_THRESHOLD = 5  # consecutive failed polling attempts before alerting admins
+
+
 class ChildManager:
     def __init__(self, *, registry: BotRegistry, master_bot: Bot | None = None,
-                 bots: BotFactory | None = None) -> None:
+                 bots: BotFactory | None = None, admin_ids: frozenset[int] = frozenset()) -> None:
         self.registry = registry
         self.master_bot = master_bot
         self.bots = bots or BotFactory()
+        self.admin_ids = admin_ids
         self.files: Any = None  # FilesController, set by zikomedia.service.start_files
         self._tasks: dict[int, asyncio.Task[None]] = {}
         self._state: dict[int, str] = {}
+        self._failures: dict[int, int] = {}  # consecutive failures per bot, reset on a clean run
+        self._alerted: set[int] = set()  # bot ids already alerted for the current failure streak
         self._closing = False
         self._lock = asyncio.Lock()
 
@@ -88,6 +95,8 @@ class ChildManager:
                                               controller=self.files))
         return dp
 
+    STABLE_AFTER_SECONDS = 60  # staying "running" at least this long counts as a real recovery
+
     async def _supervise(self, record: BotRecord) -> None:
         delay = 2
         bot_id = record.bot_id
@@ -95,6 +104,7 @@ class ChildManager:
             await self.bots.prepare(record.token, bot_id)
             bot = self.bots.bot(record.token)
             sweeper: asyncio.Task[None] | None = None
+            started_at = 0.0
             try:
                 me = await asyncio.wait_for(bot.get_me(), timeout=60)
                 if me.id != bot_id:
@@ -106,6 +116,7 @@ class ChildManager:
                     BotCommand(command="panel", description="ورود به پنل وب"),
                 ])
                 self._state[bot_id] = "running"
+                started_at = time.monotonic()
                 if self.files is not None:
                     self.files.usernames[bot_id] = me.username or ""
                     sweeper = asyncio.create_task(delete_sweeper(self.files.current, bot, bot_id),
@@ -126,6 +137,17 @@ class ChildManager:
             except Exception as exc:  # network and Telegram errors: retry with backoff
                 logger.warning("Child bot stopped bot_id=%s error=%s; retry in %ss",
                                bot_id, type(exc).__name__, delay)
+                # A failure shortly after reaching "running" is still part of the same crash
+                # loop (the bot never actually stayed up); only a real stretch of uptime clears
+                # the streak, otherwise a bot that connects but immediately drops every time
+                # would reset to zero on every attempt and this would never fire.
+                if started_at and time.monotonic() - started_at >= self.STABLE_AFTER_SECONDS:
+                    self._failures.pop(bot_id, None)
+                    self._alerted.discard(bot_id)
+                self._failures[bot_id] = self._failures.get(bot_id, 0) + 1
+                if self._failures[bot_id] >= CRASH_ALERT_THRESHOLD and bot_id not in self._alerted:
+                    self._alerted.add(bot_id)
+                    await self._notify_admins_of_crash_loop(record, self._failures[bot_id])
             finally:
                 if sweeper is not None:
                     sweeper.cancel()
@@ -148,3 +170,19 @@ class ChildManager:
                       "اگر توکن را در @BotFather عوض کردهاید، از «➕ اتصال ربات» توکن جدید را بفرستید."))
         except Exception as exc:
             logger.info("Owner notification failed bot_id=%s error=%s", record.bot_id, type(exc).__name__)
+
+    async def _notify_admins_of_crash_loop(self, record: BotRecord, failures: int) -> None:
+        """Alerts the platform admins (not just the bot's owner): a bot that cannot stay connected
+        for CRASH_ALERT_THRESHOLD consecutive attempts is very likely a server-side problem
+        (network, rate limiting, a bad token file) worth an operator's attention, not something
+        the owner can fix by reconnecting their own bot."""
+        if self.master_bot is None or not self.admin_ids:
+            return
+        text = (f"⚠️ ربات @{record.username} (owner {record.user_id}) {failures} بار پیاپی "
+               "قطع شده و دوباره وصل نشده است. وضعیت سرور را بررسی کنید.")
+        for admin_id in self.admin_ids:
+            try:
+                await self.master_bot.send_message(chat_id=admin_id, text=text)
+            except Exception as exc:
+                logger.info("Admin crash-loop alert failed admin_id=%s error=%s",
+                           admin_id, type(exc).__name__)

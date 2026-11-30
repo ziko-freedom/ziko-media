@@ -17,7 +17,9 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from zikomedia.bot import MEDIA, human_size
+from zikomedia.ratelimit import SlidingWindow
 from zikomedia.registry import BotTaken, LimitReached
+from zikomedia.retry import retry_telegram
 from zikomedia.settings import BOT_TOKEN_RE
 from zikomedia.setup_panel import HOME_CB
 
@@ -74,10 +76,12 @@ async def probe_token(token: str, factory: Any = None) -> ProbeResult:
     except TokenValidationError:
         return "invalid"
     try:
-        me = await bot.get_me()
+        # A short retry: a brief network blip on this server must not immediately tell the user
+        # their token was rejected and make them resend it for no reason.
+        me = await retry_telegram(bot.get_me, attempts=3, base_delay=1.0)
     except TelegramUnauthorizedError:
         return "rejected"
-    except Exception:  # network problems; the token is never logged
+    except Exception:  # still failing after retries; the token is never logged
         return "network"
     finally:
         await bot.session.close()
@@ -103,6 +107,11 @@ def create_master_router(
 ) -> Router:
     router = Router(name="master")
     router.message.filter(F.chat.type == ChatType.PRIVATE)
+    # Bounds how fast ANY one user can submit candidate tokens. Without this, someone who has a
+    # leaked bot token (or is just guessing at scale) could script many rapid attempts to claim
+    # it before its real owner connects it themselves -- BotTaken only protects whoever gets
+    # there first, so the submission rate itself needs a limit too.
+    connect_limiter = SlidingWindow(5, window=600)
 
     def menu(user_id: int) -> InlineKeyboardMarkup:
         rows = [[btn("➕ ساخت ربات جدید", "connect")], [btn("🤖 رباتهای من", "mine"), btn("📖 راهنما", "help")]]
@@ -233,6 +242,10 @@ def create_master_router(
         if not BOT_TOKEN_RE.fullmatch(token):
             await message.answer("❌ این شبیه توکن BotFather نیست (مثل <code>123456:ABC…</code>). "
                                  "دوباره بفرستید یا /cancel." + warn, parse_mode=ParseMode.HTML)
+            return
+        if not connect_limiter.allow(user_id):
+            await state.clear()
+            await message.answer("⏳ تعداد تلاش برای اتصال ربات زیاد بود. ۱۰ دقیقه بعد دوباره امتحان کنید." + warn)
             return
         checking = await message.answer("⏳ در حال بررسی توکن با تلگرام…")
         result = await probe(token)

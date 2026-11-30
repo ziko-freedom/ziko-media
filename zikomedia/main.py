@@ -33,7 +33,7 @@ async def run() -> None:
     factory = BotFactory.from_env(os.environ, data_dir=settings.data_dir)
     await factory.prepare(settings.bot_token, int(settings.bot_token.split(":", 1)[0]))
     bot = factory.bot(settings.bot_token)
-    manager = ChildManager(registry=registry, master_bot=bot, bots=factory)
+    manager = ChildManager(registry=registry, master_bot=bot, bots=factory, admin_ids=settings.admin_ids)
     controller = None
     sweeper: asyncio.Task[None] | None = None
     try:

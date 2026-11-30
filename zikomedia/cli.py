@@ -876,6 +876,105 @@ def backup_now(values: dict[str, str]) -> Path | None:
     return target
 
 
+def pre_update_backup(values: dict[str, str]) -> Path | None:
+    """A backup kept OUTSIDE the normal 14-slot rotation, specifically so Rollback can always
+    find the one made right before the last Update, even if 14 regular backups have since run."""
+    target = backup_now(values)
+    if target is None:
+        return None
+    pre_update = target.with_name(f"pre-update-{target.name}")
+    shutil.copy2(target, pre_update)
+    return pre_update
+
+
+def latest_pre_update_backup() -> Path | None:
+    candidates = sorted(BACKUP_DIR.glob("pre-update-ziko-media-*.tar.gz"))
+    return candidates[-1] if candidates else None
+
+
+def restore_backup(archive: Path, target_dir: Path) -> None:
+    """Extracts a backup made by backup_now() into ``target_dir``.
+
+    Pure extraction, nothing systemd- or root-specific: the interactive menu below wraps this
+    with stop/start of the live service and a safety copy of whatever was already in target_dir,
+    but this function itself only needs a readable archive and a writable directory, which is
+    what makes it something a test can actually exercise end to end.
+    """
+    if not archive.is_file():
+        raise FileNotFoundError(f"backup archive not found: {archive}")
+    target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tarfile.open(archive, "r:gz") as tar:
+        # Reject anything trying to escape target_dir (a path-traversal member in a tampered or
+        # corrupted archive) before extracting a single byte.
+        root = target_dir.resolve()
+        for member in tar.getmembers():
+            resolved = (target_dir / member.name).resolve()
+            if not resolved.is_relative_to(root):
+                raise StorageRestoreError(f"refusing to extract unsafe archive member: {member.name}")
+        tar.extractall(target_dir, filter="data")  # noqa: S202 - members already validated above
+
+
+class StorageRestoreError(RuntimeError):
+    pass
+
+
+def restore_backup_over_live_data(values: dict[str, str], archive: Path) -> Path:
+    """Restores ``archive`` into the live data directory, keeping a dated safety copy of
+    whatever was there first (so a bad restore, or a wrong archive, is itself reversible).
+    Does not stop or start the service -- the caller (the interactive menu) does that, since
+    this module has no systemd dependency and stays testable without root.
+    """
+    target = data_dir(values)
+    safety: Path | None = None
+    if target.exists():
+        safety = target.with_name(f"{target.name}.pre-restore-{datetime.now(UTC):%Y%m%dT%H%M%SZ}")
+        shutil.move(str(target), str(safety))
+    try:
+        restore_backup(archive, target)
+    except BaseException:
+        if safety is not None:
+            shutil.rmtree(target, ignore_errors=True)
+            shutil.move(str(safety), str(target))
+        raise
+    return safety if safety is not None else target
+
+
+def restore_and_restart(values: dict[str, str], archive: Path) -> None:
+    restart_service("stop")
+    try:
+        safety = restore_backup_over_live_data(values, archive)
+    except (StorageRestoreError, OSError, FileNotFoundError, tarfile.TarError) as exc:
+        fail(f"restore failed, nothing was changed: {exc}")
+        restart_service("start")
+        return
+    restart_service("start")
+    if service_state() == "active":
+        done(f"restored {archive.name}; the previous data is kept at {safety}")
+    else:
+        fail(f"restored {archive.name}, but the service did not come back up; check Logs. "
+            f"The previous data is kept at {safety} if you need to revert this restore.")
+
+
+def restore_menu(menu: Menu, values: dict[str, str]) -> None:
+    page("Restore from backup")
+    backups = sorted(BACKUP_DIR.glob("*ziko-media-*.tar.gz"), reverse=True)
+    if not backups:
+        fail(f"no backups found in {BACKUP_DIR}")
+        menu.pause()
+        return
+    items = [f"{p.name}  ({human(p.stat().st_size)}, {datetime.fromtimestamp(p.stat().st_mtime, UTC):%Y-%m-%d %H:%M} UTC)"
+            for p in backups[:20]]
+    choice = menu.choose("Choose a backup to restore", items)
+    if choice is None:
+        return
+    archive = backups[choice]
+    warn("the service will be STOPPED during restore, and the current data will be kept as a "
+        "dated copy next to it (nothing is deleted).")
+    if menu.confirm(f"Restore {archive.name} now?"):
+        restore_and_restart(values, archive)
+    menu.pause()
+
+
 MAIN_ITEMS = (
     "Live dashboard",
     "Connectivity check     internet, Telegram, public domain",
@@ -885,7 +984,9 @@ MAIN_ITEMS = (
     "Logs                   live service log",
     "Service                restart, stop, start",
     "Backup now             /var/backups/ziko-media",
+    "Restore from backup    stops the service, keeps a copy of the current data",
     "Update                 latest version, keeps settings and files",
+    "Rollback               restore the pre-update backup made by Update",
     "Uninstall",
 )
 
@@ -928,10 +1029,21 @@ def interactive() -> int:
                 warn("it contains bot-tokens.key: keep it private and off this server")
             menu.pause()
         elif choice == 8:
+            restore_menu(menu, values)
+        elif choice == 9:
             page("Update")
             if menu.confirm("Update now? Settings and files are kept"):
+                pre_update_backup(values)
                 return subprocess.call(["bash", str(APP_DIR / "install.sh"), "--update"])
-        elif choice == 9:
+        elif choice == 10:
+            page("Rollback")
+            archive = latest_pre_update_backup()
+            if archive is None:
+                fail("no pre-update backup was found (Update makes one automatically before it runs)")
+            elif menu.confirm(f"Restore {archive.name}? The service will be stopped and restarted"):
+                restore_and_restart(values, archive)
+            menu.pause()
+        elif choice == 11:
             page("Uninstall")
             purge = menu.confirm("Also delete ALL files and settings (cannot be undone)?")
             if menu.confirm("Uninstall ZIKO Media now?"):

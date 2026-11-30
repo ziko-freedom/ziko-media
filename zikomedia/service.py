@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from zikomedia.backend import LocalBackend
+from zikomedia.backend import LocalBackend, StorageBackend
 from zikomedia.config import FilesConfig, load_or_create_secret
 from zikomedia.ingest import Ingestor
 from zikomedia.migrations import MASTER_SCOPE
@@ -29,11 +29,12 @@ class PlatformHooks:
     """Master-only operations the dashboard may call (provided by zikomedia.main)."""
     list_bots: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
     set_bot_enabled: Callable[[int, bool], Awaitable[None]] | None = None
+    notify_admins: Callable[[str], Awaitable[None]] | None = None
 
 
 class FilesService:
     def __init__(self, config: FilesConfig, *, store: FileStore | None = None,
-                 backend: LocalBackend | None = None, admin_ids: Iterable[int] = ()) -> None:
+                 backend: StorageBackend | None = None, admin_ids: Iterable[int] = ()) -> None:
         self.config = config
         self.admin_ids = frozenset(admin_ids)
         self.store = store or FileStore(
@@ -44,6 +45,7 @@ class FilesService:
         self.hooks = PlatformHooks()
         self.usernames: dict[int, str] = {}  # tenant_id -> bot username (for t.me delivery links)
         self._last_optimize: Any = None
+        self._last_disk_alert: float = 0.0
         self._runner: Any = None
         self._cleanup_task: asyncio.Task[None] | None = None
 
@@ -143,11 +145,36 @@ class FilesService:
         if self._optimize_due():
             await self.store.optimize()
         await self.store.prune()
+        await self._check_disk_alert()
         result = {"expired_blobs": len(expired), "removed_blobs": removed, "partial_uploads": leftovers,
                   "bot_api_cache_files": bot_api_swept}
         if any(result.values()):
             logger.info("Files cleanup %s", result)
         return result
+
+    DISK_ALERT_MB = 1024  # alert well before LocalBackend's own 256 MB hard stop
+    DISK_ALERT_COOLDOWN_SECONDS = 3600  # do not re-alert every cleanup cycle while still low
+
+    async def _check_disk_alert(self) -> None:
+        hook = self.hooks.notify_admins
+        if hook is None:
+            return
+        try:
+            _used, free = await asyncio.to_thread(self.backend.disk_usage)
+        except Exception:
+            return
+        free_mb = free // (1024 * 1024)
+        now = time.monotonic()
+        if free_mb < self.DISK_ALERT_MB:
+            if now - self._last_disk_alert >= self.DISK_ALERT_COOLDOWN_SECONDS:
+                self._last_disk_alert = now
+                try:
+                    await hook(f"⚠️ فضای آزاد دیسک سرویس کم است "
+                              f"({free_mb:,} MB). بهزودی فضا باز کنید یا دیسک را بزرگ کنید.")
+                except Exception:
+                    logger.warning("Disk-space admin alert failed", exc_info=True)
+        else:
+            self._last_disk_alert = 0.0  # back above the threshold: the next dip alerts again
 
     _BOT_API_CACHE_MAX_AGE_HOURS = 72
 
@@ -286,8 +313,19 @@ class FilesController:
             else:
                 await manager.stop_tenant(bot_id)
 
+        async def notify_admins(text: str) -> None:
+            bot = manager.master_bot
+            if bot is None:
+                return
+            for admin_id in self.admin_ids:
+                try:
+                    await bot.send_message(chat_id=admin_id, text=text)
+                except Exception:
+                    logger.info("Admin alert delivery failed admin_id=%s", admin_id, exc_info=True)
+
         service.hooks.list_bots = list_bots
         service.hooks.set_bot_enabled = set_bot_enabled
+        service.hooks.notify_admins = notify_admins
 
     async def close(self) -> None:
         async with self._lock:

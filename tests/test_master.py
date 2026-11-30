@@ -103,6 +103,21 @@ async def test_bad_tokens_are_refused(tmp_path: Path, result: Any, text: str) ->
     await registry.close()
 
 
+async def test_connect_attempts_are_rate_limited_per_user(tmp_path: Path) -> None:
+    """Submitting candidate tokens is throttled, independent of whether each one is valid --
+    otherwise someone could script rapid attempts to claim a bot before its real owner connects
+    it (BotTaken only protects whoever gets there first; the attempt RATE needs its own limit)."""
+    dp, bot, session, registry, _manager = await harness(tmp_path, "rejected")
+    await dp.feed_update(bot, message(7, "/connect_bot"))
+    for _ in range(5):
+        await dp.feed_update(bot, message(7, TOKEN))
+    texts = sent(session)
+    assert not any("زیاد بود" in t for t in texts)  # the first 5 attempts are not yet limited
+    await dp.feed_update(bot, message(7, TOKEN))  # the 6th attempt in the same window
+    assert any("زیاد بود" in t for t in sent(session))
+    await registry.close()
+
+
 async def test_owner_cannot_re_enable_a_bot_the_admin_disabled(tmp_path: Path) -> None:
     dp, bot, _session, registry, manager = await harness(tmp_path, None)
     await registry.add(user_id=7, bot_id=777000, username="files_bot", token=TOKEN)
