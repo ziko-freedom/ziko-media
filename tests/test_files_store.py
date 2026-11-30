@@ -195,3 +195,37 @@ async def test_bans_are_per_tenant(tmp_path: Path) -> None:
     assert await svc.for_tenant(101).touch_user(55) is False
     assert await svc.for_tenant(202).touch_user(55) is True
     await svc.store.close()
+
+
+async def test_reaction_toggles_off_and_switches(tmp_path: Path) -> None:
+    svc = await make_service(tmp_path)
+    files = svc.for_tenant(101)
+    record = await store_blob(svc, 101, b"x")
+    assert await files.set_reaction(record.id, 1, "like") == (1, 0)
+    assert await files.set_reaction(record.id, 2, "dislike") == (1, 1)
+    assert await files.set_reaction(record.id, 1, "like") == (0, 1)  # same reaction again: cleared
+    assert await files.set_reaction(record.id, 2, "like") == (1, 0)  # switched from dislike to like
+    await svc.store.close()
+
+
+async def test_reactions_are_isolated_per_tenant(tmp_path: Path) -> None:
+    svc = await make_service(tmp_path)
+    a, b = svc.for_tenant(101), svc.for_tenant(202)
+    record = await store_blob(svc, 101, b"x")
+    await a.set_reaction(record.id, 1, "like")
+    assert await a.reaction_counts(record.id) == (1, 0)
+    assert await b.reaction_counts(record.id) == (0, 0)  # another tenant never sees it
+    with pytest.raises(ValueError):
+        await a.set_reaction(record.id, 1, "neutral")
+    await svc.store.close()
+
+
+async def test_deleting_a_file_clears_its_reactions(tmp_path: Path) -> None:
+    svc = await make_service(tmp_path)
+    files = svc.for_tenant(101)
+    record = await store_blob(svc, 101, b"x")
+    await files.set_reaction(record.id, 1, "like")
+    await files.set_reaction(record.id, 2, "dislike")
+    await files.delete_files([record.id], actor="owner:7")
+    assert await files.reaction_counts(record.id) == (0, 0)
+    await svc.store.close()

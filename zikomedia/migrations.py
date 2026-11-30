@@ -181,6 +181,24 @@ CREATE INDEX ix_sessions_expires ON sessions (expires_at);
 -- Per-user upload quota in "everyone" bots (bytes, not just the whole bot's quota). 0 = unlimited.
 ALTER TABLE tenant_settings ADD COLUMN per_user_quota_mb INTEGER NOT NULL DEFAULT 0;
 """),
+    (4, """
+-- Whether a file's name was made up by us (no real filename from Telegram, e.g. a photo, voice
+-- note or sticker) rather than coming from the sender. Lets delivery skip a useless caption.
+ALTER TABLE files ADD COLUMN auto_named INTEGER NOT NULL DEFAULT 0 CHECK (auto_named IN (0, 1));
+"""),
+    (5, """
+-- A recipient's public like/dislike on a delivered file. One row per user: clicking the same
+-- reaction again removes it; clicking the other one replaces it.
+CREATE TABLE file_reactions (
+    tenant_id INTEGER NOT NULL,
+    file_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    reaction TEXT NOT NULL CHECK (reaction IN ('like', 'dislike')),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, file_id, user_id)
+);
+CREATE INDEX ix_file_reactions_file ON file_reactions (tenant_id, file_id);
+"""),
 )
 
 LATEST = MIGRATIONS[-1][0]

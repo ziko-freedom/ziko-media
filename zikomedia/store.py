@@ -125,6 +125,7 @@ class FileRecord:
     storage_key: str = ""
     tg_file_id: str | None = None
     storage: str = "local"  # local | telegram
+    auto_named: bool = False  # True: name was made up by us, not sent by the user
 
     @property
     def web_downloadable(self) -> bool:
@@ -180,6 +181,7 @@ def _file(row: Any) -> FileRecord:
         storage_key=row["storage_key"] if "storage_key" in keys else "",
         tg_file_id=row["tg_file_id"] if "tg_file_id" in keys else None,
         storage=row["storage"] if "storage" in keys else "local",
+        auto_named=bool(row["auto_named"]) if "auto_named" in keys else False,
     )
 
 
@@ -195,7 +197,7 @@ def _link(row: Any) -> LinkRecord:
 _FILE_COLUMNS = (
     "f.id, f.tenant_id, f.uploader_id, f.blob_id, f.name, f.mime, f.kind, f.size, f.created_at, "
     "f.expires_at, f.deleted_at, f.downloads, f.bytes_served, f.tg_file_id, f.storage, "
-    "COALESCE(b.sha256, '') AS sha256, COALESCE(b.storage_key, '') AS storage_key"
+    "COALESCE(b.sha256, '') AS sha256, COALESCE(b.storage_key, '') AS storage_key, f.auto_named"
 )
 # A file is usable when it is not deleted and its bytes exist (blob on disk, or kept in Telegram).
 _FILE_USABLE = "f.deleted_at IS NULL AND (b.id IS NOT NULL OR f.storage = 'telegram')"
@@ -205,7 +207,7 @@ _LINK_COLUMNS = (
     "l.id, l.tenant_id, l.file_id, l.expires_at, l.max_downloads, l.downloads, l.revoked_at, "
     "l.created_by, l.created_at, l.password_hash"
 )
-KINDS = ("document", "video", "audio", "voice", "animation", "video_note", "photo")
+KINDS = ("document", "video", "audio", "voice", "animation", "video_note", "photo", "sticker")
 
 
 class FileStore:
@@ -825,6 +827,7 @@ class TenantFiles:
     async def add_file(
         self, *, uploader_id: int, sha256: str, size: int, storage_key: str, name: str, mime: str,
         kind: str, expires_at: str | None, tg_unique_id: str | None = None, tg_file_id: str | None = None,
+        auto_named: bool = False,
     ) -> FileRecord:
         if kind not in KINDS:
             raise ValueError("unsupported kind")
@@ -845,9 +848,10 @@ class TenantFiles:
                 blob_id = (await cur.fetchone())["id"]
             async with conn.execute(
                 "INSERT INTO files (tenant_id, uploader_id, blob_id, tg_unique_id, tg_file_id, name, mime, kind, "
-                "size, created_at, expires_at, storage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local') RETURNING id",
+                "size, created_at, expires_at, storage, auto_named) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?) RETURNING id",
                 (tid, uploader_id, blob_id, tg_unique_id, tg_file_id, name, mime, kind, size, now,
-                 expires_at)) as cur:
+                 expires_at, int(auto_named))) as cur:
                 file_id = (await cur.fetchone())["id"]
             await self._audit(conn, f"user:{uploader_id}", "file.upload", str(file_id), f"{kind} {size} bytes")
             return int(file_id)
@@ -858,7 +862,7 @@ class TenantFiles:
 
     async def add_telegram_file(
         self, *, uploader_id: int, size: int, name: str, mime: str, kind: str, expires_at: str | None,
-        tg_file_id: str, tg_unique_id: str | None = None,
+        tg_file_id: str, tg_unique_id: str | None = None, auto_named: bool = False,
     ) -> FileRecord:
         """A file kept only in Telegram (above the web limit): no blob, delivered by the bot."""
         if kind not in KINDS:
@@ -871,10 +875,10 @@ class TenantFiles:
         async def work(conn: aiosqlite.Connection) -> int:
             async with conn.execute(
                 "INSERT INTO files (tenant_id, uploader_id, blob_id, tg_unique_id, tg_file_id, name, mime, kind, "
-                "size, created_at, expires_at, storage) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'telegram') "
-                "RETURNING id",
+                "size, created_at, expires_at, storage, auto_named) "
+                "VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'telegram', ?) RETURNING id",
                 (tid, uploader_id, tg_unique_id, tg_file_id, name, mime, kind, max(0, size), now,
-                 expires_at)) as cur:
+                 expires_at, int(auto_named))) as cur:
                 file_id = (await cur.fetchone())["id"]
             await self._audit(conn, f"user:{uploader_id}", "file.upload", str(file_id),
                               f"{kind} {size} bytes (telegram)")
@@ -971,6 +975,7 @@ class TenantFiles:
                     blob = await cur.fetchone()
                 if blob is not None and blob["refcount"] == 0:
                     released.append((int(blob["id"]), str(blob["storage_key"])))
+                await conn.execute("DELETE FROM file_reactions WHERE tenant_id = ? AND file_id = ?", (tid, file_id))
                 await self._audit(conn, actor, "file.delete", str(file_id))
             return released
         return list(await self.store._tx(work))
@@ -1110,6 +1115,35 @@ class TenantFiles:
             for row_id in ids:
                 await conn.execute("DELETE FROM scheduled_deletes WHERE id = ? AND tenant_id = ?", (row_id, tid))
         await self.store._tx(work)
+
+    # ------------------------------------------------------------------ reactions & comments
+    async def set_reaction(self, file_id: int, user_id: int, reaction: str) -> tuple[int, int]:
+        """Sets ``user_id``'s like/dislike on a file; clicking the same reaction again clears it.
+
+        Returns the file's (likes, dislikes) counts after the change.
+        """
+        if reaction not in ("like", "dislike"):
+            raise ValueError("unsupported reaction")
+        now = self.store.now()
+        tid = self.tenant_id
+
+        async def work(conn: aiosqlite.Connection) -> None:
+            async with conn.execute(
+                "DELETE FROM file_reactions WHERE tenant_id = ? AND file_id = ? AND user_id = ? AND reaction = ?",
+                (tid, file_id, user_id, reaction)) as cur:
+                cleared = cur.rowcount == 1
+            if not cleared:  # was not already this reaction: set it (replacing any other)
+                await conn.execute(
+                    "INSERT OR REPLACE INTO file_reactions (tenant_id, file_id, user_id, reaction, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)", (tid, file_id, user_id, reaction, now))
+        await self.store._tx(work)
+        return await self.reaction_counts(file_id)
+
+    async def reaction_counts(self, file_id: int) -> tuple[int, int]:
+        row = await self.store._fetchone(
+            "SELECT SUM(reaction = 'like') AS likes, SUM(reaction = 'dislike') AS dislikes "
+            "FROM file_reactions WHERE tenant_id = ? AND file_id = ?", (self.tenant_id, int(file_id)))
+        return (int(row["likes"] or 0), int(row["dislikes"] or 0)) if row else (0, 0)
 
     async def get_link(self, link_id: int) -> LinkRecord | None:
         row = await self.store._fetchone(

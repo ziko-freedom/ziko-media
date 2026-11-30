@@ -36,12 +36,27 @@ SENDERS = {  # kind -> (bot method, argument name)
     "audio": ("send_audio", "audio"), "voice": ("send_voice", "voice"),
     "animation": ("send_animation", "animation"), "video_note": ("send_video_note", "video_note"),
     "photo": ("send_photo", "photo"),
+    "sticker": ("send_sticker", "sticker"),
 }
 SEND_DELAY = 0.06  # stay under Telegram's per-chat rate for bundles
 
 
 class JoinCB(CallbackData, prefix="zj"):
     token: str
+
+
+class ReactCB(CallbackData, prefix="zr"):
+    file_id: int
+    kind: str  # like | dislike
+
+
+class ViewDeleteCB(CallbackData, prefix="zvd"):
+    file_id: int
+    action: str  # ask | yes | no
+
+
+class CommentCB(CallbackData, prefix="zc"):
+    file_id: int
 
 
 def telegram_link(username: str, token: str) -> str:
@@ -56,6 +71,23 @@ def autodelete_label(seconds: int) -> str:
     if seconds < 3600:
         return f"{seconds // 60} دقیقه"
     return f"{seconds // 3600} ساعت"
+
+
+def view_panel_text(views: int) -> str:
+    return f"👀 تعداد بازدید: {views:,}"
+
+
+def view_panel_keyboard(file_id: int, *, likes: int, dislikes: int) -> InlineKeyboardMarkup:
+    """Delete / like-dislike / send-comment panel shown under a delivered file. ``file_id`` is
+    the link's nominal file: for a bundle, every item in it shares this one panel (same as the
+    existing download-count attribution inside Telegram delivery)."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🗑 حذف", callback_data=ViewDeleteCB(file_id=file_id, action="ask").pack())],
+        [InlineKeyboardButton(text=f"{likes:,} like", callback_data=ReactCB(file_id=file_id, kind="like").pack()),
+         InlineKeyboardButton(text=f"{dislikes:,} dislike",
+                              callback_data=ReactCB(file_id=file_id, kind="dislike").pack())],
+        [InlineKeyboardButton(text="💬 ارسال نظر", callback_data=CommentCB(file_id=file_id).pack())],
+    ])
 
 
 async def missing_channels(bot: Any, channels: list[dict[str, Any]], user_id: int) -> list[dict[str, Any]]:
@@ -92,7 +124,9 @@ async def send_item(bot: Any, service: Any, chat_id: int, file: FileRecord, *, p
         # backend (if one is ever added) decides for itself how to hand Telegram a readable file.
         source = service.backend.telegram_input(file.storage_key, file.name)
     kwargs: dict[str, Any] = {"chat_id": chat_id, argument: source, "protect_content": protect}
-    if method != "send_video_note":
+    # No caption for kinds Telegram does not support one on, and for a name we made up ourselves
+    # (photo/voice/sticker/...): showing it back to the recipient (e.g. "file_AgADn...") is noise.
+    if method not in ("send_video_note", "send_sticker") and not file.auto_named:
         kwargs["caption"] = file.name[:1000]
     for attempt in range(2):
         try:
@@ -155,6 +189,13 @@ async def deliver(bot: Any, service: Any, *, tenant_id: int, chat_id: int, user_
             chat_id, f"⏱ این {'فایل' if len(sent) == 1 else 'فایل‌ها'} تا {autodelete_label(settings.autodelete_seconds)} "
                      "دیگر خودکار حذف می‌شود.")
         await files.schedule_deletes(chat_id, [*sent, note.message_id], settings.autodelete_seconds)
+    if sent:
+        # The link's nominal file: for a bundle every item shares this one panel, matching the
+        # existing download-count attribution for bundles inside Telegram delivery.
+        nominal = await files.get_file(view.link.file_id) or view.items[0]
+        likes, dislikes = await files.reaction_counts(nominal.id)
+        await bot.send_message(chat_id, view_panel_text(nominal.downloads),
+                               reply_markup=view_panel_keyboard(nominal.id, likes=likes, dislikes=dislikes))
     return "ok" if sent else "failed"
 
 

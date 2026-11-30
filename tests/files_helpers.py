@@ -40,13 +40,15 @@ async def make_service(tmp: Path, clock: Clock | None = None, **overrides: Any) 
 
 
 async def store_blob(service: FilesService, tenant_id: int, data: bytes, *, name: str = "a.bin",
-                     uploader: int = 7, expires_at: str | None = None, unique: str | None = None) -> Any:
+                     uploader: int = 7, expires_at: str | None = None, unique: str | None = None,
+                     kind: str = "document", mime: str = "application/octet-stream",
+                     auto_named: bool = False) -> Any:
     writer = service.backend.new_writer(len(data) + 1)
     writer.write(data)
     key, _existed = service.backend.commit(writer, tenant_id)
     return await service.for_tenant(tenant_id).add_file(
-        uploader_id=uploader, sha256=writer.sha256, size=writer.size, storage_key=key, name=name,
-        mime="application/octet-stream", kind="document", expires_at=expires_at, tg_unique_id=unique)
+        uploader_id=uploader, sha256=writer.sha256, size=writer.size, storage_key=key, name=name, mime=mime,
+        kind=kind, expires_at=expires_at, tg_unique_id=unique, auto_named=auto_named)
 
 
 class FakeBot:
@@ -76,4 +78,12 @@ def document_message(file_id: str, unique_id: str, size: int | None, name: str =
     document = SimpleNamespace(file_id=file_id, file_unique_id=unique_id, file_name=name,
                                mime_type="application/pdf", file_size=size)
     return SimpleNamespace(document=document, video=None, audio=None, voice=None, animation=None,
-                           video_note=None, photo=None)
+                           video_note=None, photo=None, sticker=None)
+
+
+def sticker_message(file_id: str, unique_id: str, size: int | None, *, is_animated: bool = False,
+                    is_video: bool = False) -> Any:
+    sticker = SimpleNamespace(file_id=file_id, file_unique_id=unique_id, file_size=size,
+                              is_animated=is_animated, is_video=is_video)
+    return SimpleNamespace(document=None, video=None, audio=None, voice=None, animation=None,
+                           video_note=None, photo=None, sticker=sticker)

@@ -134,3 +134,62 @@ async def test_bundles_are_delivered_in_order(tmp_path: Path) -> None:
     assert await deliver(bot, svc, tenant_id=101, chat_id=USER, user_id=USER, token=token) == "ok"
     assert [k["document"] for n, k in bot.calls if n == "send_document"] == ["TG0", "TG1", "TG2"]
     await svc.store.close()
+
+
+async def test_auto_named_file_is_delivered_without_a_caption(tmp_path: Path) -> None:
+    svc = await make_service(tmp_path)
+    files = svc.for_tenant(101)
+    real = await store_blob(svc, 101, b"data", name="invoice.pdf", unique="U1")
+    made_up = await store_blob(svc, 101, b"pix", name="photo_U2.jpg", unique="U2", kind="photo",
+                               mime="image/jpeg", auto_named=True)
+    bot = TgBot()
+    _link, real_token = await files.create_link(real.id, created_by=7)
+    _link, made_up_token = await files.create_link(made_up.id, created_by=7)
+    await deliver(bot, svc, tenant_id=101, chat_id=USER, user_id=USER, token=real_token)
+    await deliver(bot, svc, tenant_id=101, chat_id=USER, user_id=USER, token=made_up_token)
+    sent = [k for n, k in bot.calls if n in ("send_document", "send_photo")]
+    assert sent[0].get("caption") == "invoice.pdf"  # a real name is still shown
+    assert "caption" not in sent[1]  # a name we made up ourselves is not
+    await svc.store.close()
+
+
+async def test_sticker_delivery_has_no_caption(tmp_path: Path) -> None:
+    svc = await make_service(tmp_path)
+    files = svc.for_tenant(101)
+    record = await files.add_telegram_file(uploader_id=7, size=10, name="sticker_U1.webp", mime="image/webp",
+                                           kind="sticker", expires_at=None, tg_file_id="TGSTICK",
+                                           auto_named=True)
+    _link, token = await files.create_link(record.id, created_by=7)
+    bot = TgBot()
+    assert await deliver(bot, svc, tenant_id=101, chat_id=USER, user_id=USER, token=token) == "ok"
+    sent = [k for n, k in bot.calls if n == "send_sticker"][-1]
+    assert sent["sticker"] == "TGSTICK" and "caption" not in sent
+    await svc.store.close()
+
+
+async def test_delivery_sends_a_view_panel_with_counts(tmp_path: Path) -> None:
+    svc, files, token = await setup(tmp_path)
+    bot = TgBot()
+    assert await deliver(bot, svc, tenant_id=101, chat_id=USER, user_id=USER, token=token) == "ok"
+    panels = [k for n, k in bot.calls if n == "send_message" and "تعداد بازدید" in k.get("text", "")]
+    assert panels and "1" in panels[-1]["text"]  # one delivery so far
+    buttons = [b.text for row in panels[-1]["reply_markup"].inline_keyboard for b in row]
+    assert "🗑 حذف" in buttons and "💬 ارسال نظر" in buttons and "0 like" in buttons and "0 dislike" in buttons
+    await svc.store.close()
+
+
+async def test_view_panel_is_not_sent_on_failed_delivery(tmp_path: Path) -> None:
+    svc = await make_service(tmp_path)
+    files = svc.for_tenant(101)
+    record = await files.add_telegram_file(uploader_id=7, size=10, name="v.mp4", mime="video/mp4", kind="video",
+                                           expires_at=None, tg_file_id="BAD")
+    _link, token = await files.create_link(record.id, created_by=7)
+
+    class FailingBot(TgBot):
+        async def send_video(self, *a: Any, **k: Any) -> Any:
+            raise RuntimeError("boom")
+
+    bot = FailingBot()
+    assert await deliver(bot, svc, tenant_id=101, chat_id=USER, user_id=USER, token=token) == "failed"
+    assert not any("تعداد بازدید" in k.get("text", "") for n, k in bot.calls if n == "send_message")
+    await svc.store.close()

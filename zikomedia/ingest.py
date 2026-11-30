@@ -34,6 +34,7 @@ class Incoming:
     name: str
     mime: str
     size: int | None
+    auto_named: bool = False  # True: no real filename came from Telegram (photo, voice, sticker, ...)
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,40 +67,47 @@ def _mime(name: str, given: str | None, default: str) -> str:
 
 
 def extract(message: Any) -> Incoming | None:
-    """The storable file of a message, or None (stickers, text, ...)."""
+    """The storable file of a message, or None (text, ...)."""
     if message.document:
         d = message.document
         name = safe_name(d.file_name, f"file_{d.file_unique_id}")
         return Incoming("document", d.file_id, d.file_unique_id, name,
-                        _mime(name, d.mime_type, "application/octet-stream"), d.file_size)
+                        _mime(name, d.mime_type, "application/octet-stream"), d.file_size,
+                        auto_named=not d.file_name)
     if message.video:
         v = message.video
         name = safe_name(v.file_name, f"video_{v.file_unique_id}.mp4")
         return Incoming("video", v.file_id, v.file_unique_id, name, _mime(name, v.mime_type, "video/mp4"),
-                        v.file_size)
+                        v.file_size, auto_named=not v.file_name)
     if message.audio:
         a = message.audio
         label = " - ".join(p for p in (a.performer, a.title) if p)
         name = safe_name(a.file_name or (f"{label}.mp3" if label else None), f"audio_{a.file_unique_id}.mp3")
         return Incoming("audio", a.file_id, a.file_unique_id, name, _mime(name, a.mime_type, "audio/mpeg"),
-                        a.file_size)
+                        a.file_size, auto_named=not (a.file_name or label))
     if message.voice:
         v = message.voice
         return Incoming("voice", v.file_id, v.file_unique_id, f"voice_{v.file_unique_id}.ogg",
-                        _mime("x.ogg", v.mime_type, "audio/ogg"), v.file_size)
+                        _mime("x.ogg", v.mime_type, "audio/ogg"), v.file_size, auto_named=True)
     if message.animation:
         a = message.animation
         name = safe_name(a.file_name, f"animation_{a.file_unique_id}.mp4")
         return Incoming("animation", a.file_id, a.file_unique_id, name, _mime(name, a.mime_type, "video/mp4"),
-                        a.file_size)
+                        a.file_size, auto_named=not a.file_name)
     if message.video_note:
         v = message.video_note
         return Incoming("video_note", v.file_id, v.file_unique_id, f"video_note_{v.file_unique_id}.mp4",
-                        "video/mp4", v.file_size)
+                        "video/mp4", v.file_size, auto_named=True)
     if message.photo:
         p = message.photo[-1]  # largest size
         return Incoming("photo", p.file_id, p.file_unique_id, f"photo_{p.file_unique_id}.jpg",
-                        "image/jpeg", p.file_size)
+                        "image/jpeg", p.file_size, auto_named=True)
+    if message.sticker:
+        s = message.sticker
+        ext, mime = ("webm", "video/webm") if s.is_video else \
+            ("tgs", "application/x-tgsticker") if s.is_animated else ("webp", "image/webp")
+        return Incoming("sticker", s.file_id, s.file_unique_id, f"sticker_{s.file_unique_id}.{ext}",
+                        mime, s.file_size, auto_named=True)
     return None
 
 
@@ -138,7 +146,7 @@ class Ingestor:
             record = await files.add_telegram_file(
                 uploader_id=uploader_id, size=size or 0, name=incoming.name, mime=incoming.mime,
                 kind=incoming.kind, expires_at=expires_at, tg_file_id=incoming.file_id,
-                tg_unique_id=incoming.unique_id)
+                tg_unique_id=incoming.unique_id, auto_named=incoming.auto_named)
             _link, token = await files.create_link(record.id, created_by=uploader_id)
             return IngestResult(record, token, False)
 
@@ -160,14 +168,18 @@ class Ingestor:
         async with self.blob_lock:
             reuse = await files.reusable_blob(incoming.unique_id)
             record = None
-            if reuse is not None:
+            # Only reused as a LOCAL (web-downloadable) copy if that still fits the current web
+            # limit: a dedup hit must obey a web_limit_mb lowered (e.g. to 0, Telegram only)
+            # since the file was first stored, not resurrect its old web link regardless of it.
+            if reuse is not None and reuse[2] <= web_limit:
                 _blob_id, sha256, size = reuse
                 key = self.backend.key_for(files.tenant_id, sha256)
                 if self.backend.exists(key):
                     record = await files.add_file(
                         uploader_id=uploader_id, sha256=sha256, size=size, storage_key=key,
                         name=incoming.name, mime=incoming.mime, kind=incoming.kind,
-                        expires_at=expires_at, tg_unique_id=incoming.unique_id, tg_file_id=incoming.file_id)
+                        expires_at=expires_at, tg_unique_id=incoming.unique_id, tg_file_id=incoming.file_id,
+                        auto_named=incoming.auto_named)
         if record is not None:
             _link, token = await files.create_link(record.id, created_by=uploader_id)
             return IngestResult(record, token, True)
@@ -215,7 +227,7 @@ class Ingestor:
                     record = await files.add_file(
                         uploader_id=uploader_id, sha256=writer.sha256, size=writer.size, storage_key=key,
                         name=incoming.name, mime=incoming.mime, kind=incoming.kind, expires_at=expires_at,
-                        tg_unique_id=incoming.unique_id, tg_file_id=incoming.file_id)
+                        tg_unique_id=incoming.unique_id, tg_file_id=incoming.file_id, auto_named=incoming.auto_named)
             finally:
                 if not writer.closed or writer.path.exists():
                     writer.abort()

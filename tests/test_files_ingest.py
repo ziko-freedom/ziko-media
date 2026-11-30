@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("aiosqlite")
 
 from zikomedia.ingest import IngestError, extract, safe_name  # noqa: E402
-from files_helpers import FakeBot, document_message, make_service  # noqa: E402
+from files_helpers import FakeBot, document_message, make_service, sticker_message  # noqa: E402
 
 
 async def test_upload_is_stored_and_linked(tmp_path: Path) -> None:
@@ -110,7 +111,62 @@ def test_file_names_are_sanitised() -> None:
     assert len(long) <= 180 and long.endswith(".pdf")
 
 
-def test_stickers_and_text_are_not_storable() -> None:
+def test_text_is_not_storable() -> None:
     message = document_message("f", "u", 1)
     message.document = None
     assert extract(message) is None
+
+
+def test_generated_names_are_flagged_auto_named_a_real_name_is_not() -> None:
+    # A document with a filename from the sender keeps it and is not auto_named.
+    with_name = extract(document_message("f", "u", 1, name="invoice.pdf"))
+    assert with_name is not None and with_name.name == "invoice.pdf" and not with_name.auto_named
+    # No filename from the sender (e.g. forwarded without one) -> we made one up ourselves.
+    without_name = document_message("f", "u", 1, name="")
+    without_name.document.file_name = None
+    made_up = extract(without_name)
+    assert made_up is not None and made_up.auto_named
+    # Photos, voice notes and video notes never carry a real filename from Telegram.
+    photo_msg = document_message("f", "u", 1)
+    photo_msg.document = None
+    photo_msg.photo = [SimpleNamespace(file_id="p", file_unique_id="pu", file_size=1)]
+    photo = extract(photo_msg)
+    assert photo is not None and photo.kind == "photo" and photo.auto_named
+
+
+@pytest.mark.parametrize(
+    ("is_animated", "is_video", "ext", "mime"),
+    [(False, False, "webp", "image/webp"), (True, False, "tgs", "application/x-tgsticker"),
+     (False, True, "webm", "video/webm")],
+)
+def test_sticker_is_extracted_with_the_right_extension(
+    is_animated: bool, is_video: bool, ext: str, mime: str,
+) -> None:
+    incoming = extract(sticker_message("S1", "SU1", 2048, is_animated=is_animated, is_video=is_video))
+    assert incoming is not None and incoming.kind == "sticker" and incoming.auto_named
+    assert incoming.name == f"sticker_SU1.{ext}" and incoming.mime == mime
+
+
+async def test_sticker_is_ingested_like_any_other_media(tmp_path: Path) -> None:
+    svc = await make_service(tmp_path)
+    bot = FakeBot({"S1": b"\x00" * 2048})
+    result = await svc.ingestor.ingest(bot, svc.for_tenant(5), extract(sticker_message("S1", "SU1", 2048)),
+                                       uploader_id=9)
+    assert result.file.kind == "sticker" and result.file.storage == "local" and result.file.auto_named
+    await svc.store.close()
+
+
+async def test_dedup_reuse_respects_a_lowered_web_limit(tmp_path: Path) -> None:
+    """A file kept locally while the web limit allowed it must not resurface a web link once the
+    web limit is lowered to 0 (Telegram only) and the same Telegram file is sent again."""
+    svc = await make_service(tmp_path)
+    files = svc.for_tenant(5)
+    bot = FakeBot({"f1": b"A" * 1000})
+    message = document_message("f1", "SAME", 1000)
+    first = await svc.ingestor.ingest(bot, files, extract(message), uploader_id=9)
+    assert first.file.storage == "local" and first.file.web_downloadable
+    svc.store.defaults["max_file_mb"] = 0  # the admin just switched the platform to Telegram only
+    again = await svc.ingestor.ingest(bot, files, extract(message), uploader_id=9)
+    assert again.file.storage == "telegram" and not again.file.web_downloadable
+    assert again.file.tg_file_id == "f1" and bot.downloads == 1  # no re-download, no new web link
+    await svc.store.close()

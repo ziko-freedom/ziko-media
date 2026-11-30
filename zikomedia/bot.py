@@ -19,9 +19,12 @@ from aiogram.filters import BaseFilter, Command, CommandObject, CommandStart, St
 from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from zikomedia.delivery import JoinCB, deliver, links_text, telegram_link
+from zikomedia.delivery import (
+    CommentCB, JoinCB, ReactCB, ViewDeleteCB, deliver, links_text, telegram_link, view_panel_keyboard,
+    view_panel_text,
+)
 from zikomedia.ingest import IngestError, extract
 from zikomedia.ratelimit import SlidingWindow
 from zikomedia.store import FileRecord, verify_password
@@ -31,10 +34,11 @@ TOKEN_PATTERN = r"^[A-Za-z0-9_-]{20,64}$"
 
 class Delivery(StatesGroup):
     password = State()
+    comment = State()
 
 logger = logging.getLogger("zikomedia.bot")
 
-MEDIA = F.document | F.video | F.audio | F.voice | F.animation | F.video_note | F.photo
+MEDIA = F.document | F.video | F.audio | F.voice | F.animation | F.video_note | F.photo | F.sticker
 
 ERRORS = {
     "too_large": "❌ حجم فایل بیشتر از حد مجاز است (حداکثر {limit_mb} مگابایت).",
@@ -43,7 +47,7 @@ ERRORS = {
     "telegram": "⚠️ دریافت فایل از تلگرام انجام نشد. چند لحظه بعد دوباره بفرستید.",
     "storage": "⚠️ ذخیره‌ی فایل انجام نشد. لطفاً دوباره تلاش کنید.",
     "empty": "❌ فایل خالی است.",
-    "unsupported": "❌ این نوع پیام پشتیبانی نمی‌شود. سند، ویدیو، صدا، عکس یا GIF بفرستید.",
+    "unsupported": "❌ این نوع پیام پشتیبانی نمی‌شود. سند، ویدیو، صدا، عکس، استیکر یا GIF بفرستید.",
     "banned": "⛔️ دسترسی شما به سرویس فایل این ربات مسدود شده است.",
     "rate": "⏳ تعداد ارسال‌ها زیاد است. یک دقیقه صبر کنید.",
 }
@@ -229,6 +233,113 @@ def create_files_router(provider: Any, *, tenant_id: int, owner_ids: frozenset[i
         if outcome == "password":
             await state.set_state(Delivery.password)
             await state.update_data(token=callback_data.token)
+
+    # ------------------------------------------------------------ view panel (any user)
+    comment_tries = SlidingWindow(5, window=600)
+
+    @router.callback_query(ReactCB.filter())
+    async def on_react(callback: CallbackQuery, callback_data: ReactCB, bot: Any) -> None:
+        if provider() is None or not isinstance(callback.message, Message):
+            await _answer(callback)
+            return
+        record = await files().get_file(callback_data.file_id)
+        if record is None:
+            await _answer(callback, "این فایل پیدا نشد.", alert=True)
+            return
+        likes, dislikes = await files().set_reaction(record.id, callback.from_user.id, callback_data.kind)
+        await _answer(callback, "ثبت شد.")
+        await _edit(bot, callback.message, view_panel_text(record.downloads),
+                   view_panel_keyboard(record.id, likes=likes, dislikes=dislikes))
+
+    @router.callback_query(ViewDeleteCB.filter())
+    async def on_view_delete(callback: CallbackQuery, callback_data: ViewDeleteCB, bot: Any) -> None:
+        message = callback.message if isinstance(callback.message, Message) else None
+        if callback_data.action == "ask":
+            record = await may_manage(callback.from_user.id, callback_data.file_id)
+            if record is None:
+                await _answer(callback, "این فایل وجود ندارد یا حذف شده است.", alert=True)
+                return
+            await _answer(callback)
+            if message is not None:
+                await message.answer(
+                    f"🗑 فایل <b>{html.escape(record.name)}</b> و همه‌ی لینک‌هایش حذف شود؟",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(
+                            text="✅ بله، حذف کن",
+                            callback_data=ViewDeleteCB(file_id=callback_data.file_id, action="yes").pack()),
+                        InlineKeyboardButton(
+                            text="✖️ انصراف",
+                            callback_data=ViewDeleteCB(file_id=callback_data.file_id, action="no").pack()),
+                    ]]))
+        elif callback_data.action == "yes":
+            record = await may_manage(callback.from_user.id, callback_data.file_id)
+            if record is None:
+                await _answer(callback, "این فایل وجود ندارد یا حذف شده است.", alert=True)
+                return
+            await service.delete_files(files(), [record.id], actor=f"user:{callback.from_user.id}")
+            await _answer(callback, "فایل حذف شد.")
+            if message is not None:
+                await _edit(bot, message, f"🗑 فایل #{record.id} حذف شد و لینک‌هایش دیگر کار نمی‌کنند.")
+        else:
+            await _answer(callback, "لغو شد.")
+            if message is not None:
+                await _edit(bot, message, "✖️ حذف لغو شد.")
+
+    @router.callback_query(CommentCB.filter())
+    async def on_comment_ask(callback: CallbackQuery, callback_data: CommentCB, state: FSMContext) -> None:
+        if provider() is None:
+            await _answer(callback, "⏸ سرویس فایل موقتاً خاموش است.", alert=True)
+            return
+        record = await files().get_file(callback_data.file_id)
+        if record is None:
+            await _answer(callback, "این فایل پیدا نشد.", alert=True)
+            return
+        await _answer(callback)
+        await state.set_state(Delivery.comment)
+        await state.update_data(file_id=record.id)
+        if isinstance(callback.message, Message):
+            await callback.message.reply(
+                "✍️ نظرت رو بنویس تا برای ادمین‌ها ارسال بشه؛ برای لغو ارسال: /cancel",
+                reply_markup=ForceReply(selective=True, input_field_placeholder="نظر شما..."))
+
+    @router.message(Delivery.comment, Command("cancel"))
+    async def cancel_comment(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        await message.answer("✖️ لغو شد.")
+
+    @router.message(Delivery.comment, F.text)
+    async def on_comment(message: Message, state: FSMContext, bot: Any) -> None:
+        user_id = message.from_user.id if message.from_user else 0
+        data = await state.get_data()
+        await state.clear()
+        if provider() is None:
+            await message.answer("⏸ سرویس فایل موقتاً خاموش است.")
+            return
+        record = await files().get_file(int(data.get("file_id", 0)))
+        if record is None:
+            await message.answer("این فایل دیگر در دسترس نیست.")
+            return
+        if not comment_tries.allow(user_id):
+            await message.answer("⏳ تعداد نظرها زیاد بود. کمی بعد دوباره امتحان کنید.")
+            return
+        text = (message.text or "").strip()[:2000]
+        if not text:
+            await message.answer("نظر خالی بود؛ ارسال نشد.")
+            return
+        sender = message.from_user
+        who = f"@{sender.username}" if sender and sender.username else f"آیدی {user_id}"
+        note = (f"💬 <b>نظر جدید</b> درباره‌ی <b>{html.escape(record.name)}</b> (#{record.id})\n"
+               f"از {html.escape(who)}:\n\n{html.escape(text)}")
+        delivered = False
+        for admin_id in owner_ids:
+            try:
+                await bot.send_message(admin_id, note, parse_mode=ParseMode.HTML)
+                delivered = True
+            except (TelegramBadRequest, TelegramForbiddenError):
+                pass  # the admin has not started this bot's chat yet, or has blocked it
+        await message.answer("✅ نظر شما ارسال شد. ممنون از بازخورد شما!" if delivered else
+                             "⚠️ نظر شما ثبت شد اما ارسال به ادمین انجام نشد.")
 
     # ------------------------------------------------------------ uploads
     @router.message(StateFilter(None), MEDIA, uploader)

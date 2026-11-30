@@ -160,7 +160,7 @@ def create_child_router(*, bot_id: int, owner_id: int, controller: Any) -> Route
     # ---------------------------------------------------------------- owner keyboard
     @router.message(StateFilter(None), is_owner, F.text == B_UPLOAD)
     async def upload_help(message: Message) -> None:
-        await message.answer("⬆️ فایل را همینجا بفرستید (سند، ویدیو، صدا، عکس، GIF).\n"
+        await message.answer("⬆️ فایل را همینجا بفرستید (سند، ویدیو، صدا، عکس، استیکر، GIF).\n"
                              "بعد از ذخیره، لینک دانلود برایتان ارسال میشود.", reply_markup=owner_keyboard())
 
     @router.message(StateFilter(None), is_owner, F.text == B_STATS)

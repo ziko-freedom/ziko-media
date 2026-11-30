@@ -1,3 +1,3 @@
 """ZIKO Media: file hosting and download links for Telegram bots (master bot + child bots)."""
 
-__version__ = "1.5.1"
+__version__ = "1.5.4"
