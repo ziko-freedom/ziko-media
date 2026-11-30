@@ -843,10 +843,13 @@ class FilesWeb:
         files = self.svc.for_tenant(tenant)
         usage, settings = await files.usage(), await files.settings()
         percent, quota_text = quota_line(usage["stored"], settings.quota_mb)
+        web_note = (f"فایل‌های تا {settings.web_limit_mb:,} مگ روی سرور ذخیره می‌شوند و لینک وب دارند؛ "
+                   "بزرگ‌ترها فقط داخل تلگرام تحویل داده می‌شوند و فضای سرور مصرف نمی‌کنند."
+                   if settings.web_limit_mb else
+                   "این ربات فقط تلگرام است: هیچ فایلی روی سرور ذخیره نمی‌شود و لینک وب ساخته نمی‌شود.")
         body = (f"<div class=box><h2>سهمیه‌ی این ربات</h2><div class=meter><i class=w{percent}></i></div>"
                 f"<p>{quota_text} · {usage['files']:,} فایل · سقف هر فایل: {size_cap(settings.max_file_mb)}</p>"
-                f"<p class=muted>فایل‌های تا {settings.web_limit_mb:,} مگ روی سرور ذخیره می‌شوند و لینک وب دارند؛ "
-                "بزرگ‌ترها فقط داخل تلگرام تحویل داده می‌شوند و فضای سرور مصرف نمی‌کنند.</p>"
+                f"<p class=muted>{web_note}</p>"
                 "<p class=muted>فایل‌های تکراری یک ربات فقط یک‌بار ذخیره می‌شوند؛ فضا به تفکیک هر ربات "
                 "حساب می‌شود و بین ربات‌ها اشتراکی ندارد.</p></div>")
         if session.is_master:

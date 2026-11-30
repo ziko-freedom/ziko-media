@@ -536,11 +536,13 @@ def files_menu(menu: Menu) -> None:
         current = {**{k: v for k, v in values.items() if k.startswith("ZM_")}, **panel_values(values)}
         enabled = current.get("ZM_ENABLED", "0") == "1"
         page("Files settings  (shared with /files_setup in the master bot)")
+        web_mb = current.get("ZM_MAX_MB", "20")
+        web_limit_text = "Telegram only (no web links)" if web_mb == "0" else f"{web_mb} MB (larger files: Telegram only)"
         items = [
             f"{'Turn OFF' if enabled else 'Turn ON'} the files service      "
             f"{green('on') if enabled else red('off')}",
             f"Public domain            {current.get('ZM_PUBLIC_URL', dim('not set'))}",
-            f"Web link size limit      {current.get('ZM_MAX_MB', '20')} MB (larger files: Telegram only)",
+            f"Web link size limit      {web_limit_text}",
             f"Default expiry           {current.get('ZM_DEFAULT_EXPIRY_DAYS', '30')} days (0 = never)",
             f"Storage quota per bot    {current.get('ZM_TENANT_QUOTA_MB', '2048')} MB (0 = unlimited)",
         ]
@@ -563,9 +565,10 @@ def files_menu(menu: Menu) -> None:
             change["ZM_PUBLIC_URL"] = url
         else:
             web_cap = 2000 if values.get("ZM_BOT_API_URL") else 20
-            key, low, high = {2: ("ZM_MAX_MB", 1, web_cap), 3: ("ZM_DEFAULT_EXPIRY_DAYS", 0, 3650),
+            key, low, high = {2: ("ZM_MAX_MB", 0, web_cap), 3: ("ZM_DEFAULT_EXPIRY_DAYS", 0, 3650),
                               4: ("ZM_TENANT_QUOTA_MB", 0, 10_000_000)}[choice]
-            raw = menu.ask(f"new value ({low}-{high})")
+            prompt = f"new value ({low}-{high}, 0 = Telegram only)" if key == "ZM_MAX_MB" else f"new value ({low}-{high})"
+            raw = menu.ask(prompt)
             if not is_uint(raw) or not low <= int(raw) <= high:
                 fail("invalid value")
                 menu.pause()

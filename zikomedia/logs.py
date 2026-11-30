@@ -10,7 +10,13 @@ _BOT_URL = re.compile(r"/bot\d{5,15}:[A-Za-z0-9_-]+")
 
 
 def redact(text: str) -> str:
-    return _BOT_URL.sub("/bot[REDACTED]", _TOKEN.sub("[REDACTED_TOKEN]", text))
+    text = _BOT_URL.sub("/bot[REDACTED]", _TOKEN.sub("[REDACTED_TOKEN]", text))
+    # journalctl/systemd terminals routinely mis-render right-to-left and non-ASCII text (seen in
+    # practice: a bot's own Persian display name, pulled in by aiogram's own "Run polling for
+    # bot ... - '<name>'" log line, not something this code writes itself). Scrubbing non-ASCII
+    # from every final log line -- after formatting, so it catches third-party log lines too, not
+    # just ones this codebase writes -- keeps every log readable in a plain SSH terminal.
+    return text.encode("ascii", "ignore").decode("ascii")
 
 
 class RedactingFormatter(logging.Formatter):

@@ -101,7 +101,8 @@ class TenantSettings:
     custom_quota_mb: int | None
     protect_content: bool = False
     autodelete_seconds: int = 0
-    web_limit_mb: int = 20  # files above this are kept in Telegram only (no web download)
+    web_limit_mb: int = 20  # files above this are kept in Telegram only (no web download);
+                            # 0 = every file is kept in Telegram only, no file ever gets a web link
     per_user_quota_mb: int = 0  # 0 = unlimited; caps a non-owner uploader in "everyone" bots
 
 

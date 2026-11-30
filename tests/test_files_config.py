@@ -25,13 +25,21 @@ def test_public_host_requires_https(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(("name", "value"), [
-    ("ZM_BIND", "nonsense"), ("ZM_BIND", "127.0.0.1:99999"), ("ZM_MAX_MB", "0"),
+    ("ZM_BIND", "nonsense"), ("ZM_BIND", "127.0.0.1:99999"), ("ZM_MAX_MB", "-5"), ("ZM_MAX_MB", "2001"),
     ("ZM_BACKEND", "s3"), ("ZM_DEFAULT_EXPIRY_DAYS", "9999"),
     ("ZM_PUBLIC_URL", "ftp://x"),
 ])
 def test_invalid_values_are_rejected(tmp_path: Path, name: str, value: str) -> None:
     with pytest.raises(FilesConfigError):
         FilesConfig.from_env({name: value}, data_dir=tmp_path)
+
+
+def test_zero_max_mb_means_telegram_only_and_is_valid(tmp_path: Path) -> None:
+    """0 is a real, supported value now (added after this test's siblings above were written to
+    treat 0 as invalid): it means every file is delivered through Telegram only, never stored on
+    this server or given a web link -- not an error."""
+    config = FilesConfig.from_env({"ZM_MAX_MB": "0"}, data_dir=tmp_path)
+    assert config.max_file_mb == 0
 
 
 def test_secret_key_is_created_once_with_strict_mode(tmp_path: Path) -> None:
@@ -52,7 +60,7 @@ def test_cli_status_reads_the_database_read_only(tmp_path: Path, capsys: pytest.
     assert cli.cmd_status({"ZM_ENABLED": "1"}, tmp_path) == 0
     out = capsys.readouterr().out
     assert "schema            v1" in out and "files             0" in out
-    assert cli.cmd_status({"ZM_MAX_MB": "0"}, tmp_path) == 1
+    assert cli.cmd_status({"ZM_MAX_MB": "-5"}, tmp_path) == 1  # still a genuinely invalid config
 
 
 def test_trusted_proxies(tmp_path: Path) -> None:

@@ -25,7 +25,7 @@ from zikomedia.numbers import is_uint, parse_uint
 logger = logging.getLogger("zikomedia.setup")
 
 HOME_CB = "zfs:home"
-SIZE_CHOICES = (5, 10, 20)
+SIZE_CHOICES = (0, 5, 10, 20)  # 0 = Telegram only (no web links are ever created)
 EXPIRY_CHOICES = (1, 7, 30, 90, 365, 0)
 QUOTA_CHOICES = (512, 1024, 2048, 5120, 10240, 0)  # 0 = unlimited
 KEYS = {"size": "ZM_MAX_MB", "expiry": "ZM_DEFAULT_EXPIRY_DAYS",
@@ -65,6 +65,10 @@ def normalize_url(text: str) -> tuple[str | None, str | None]:
 
 def quota_text(mb: int) -> str:
     return "نامحدود" if mb == 0 else f"{mb:,} MB"
+
+
+def size_label(mb: int) -> str:
+    return "فقط تلگرام (بدون لینک وب)" if mb == 0 else f"{mb} MB"
 
 
 def expiry_label(days: int) -> str:
@@ -129,7 +133,8 @@ def create_setup_router(controller: Any) -> Router:
             "📁 <b>ZIKO Media — فایل و لینک دانلود</b>", "",
             f"وضعیت: {state}",
             f"🌐 آدرس عمومی: {f'<code>{html.escape(url)}</code>' if url else '— تنظیم نشده'}",
-            f"📦 سقف لینک وب: {number('ZM_MAX_MB', 20)} MB (بزرگ‌ترها در تلگرام)",
+            f"📦 سقف لینک وب: {size_label(number('ZM_MAX_MB', 20))}"
+            + ("" if number("ZM_MAX_MB", 20) == 0 else " (بزرگ‌ترها در تلگرام)"),
             f"⏳ انقضای پیشفرض: {expiry_label(number('ZM_DEFAULT_EXPIRY_DAYS', 30))}",
             f"💾 سهمیه هر ربات: {quota_text(number('ZM_TENANT_QUOTA_MB', 2048))}",
         ]
@@ -155,8 +160,10 @@ def create_setup_router(controller: Any) -> Router:
         prefix = f"مرحله {step} از ۵\n\n" if wiz else ""
         if key == "size":
             text = (prefix + "📦 <b>سقف لینک وب</b>\n\nفایل‌های تا این حجم روی سرور ذخیره می‌شوند و لینک دانلود وب "
-                    "هم می‌گیرند. فایل‌های بزرگ‌تر بدون محدودیت حجم، داخل تلگرام تحویل داده می‌شوند.")
-            choices = [(f"{v} MB", v) for v in size_choices()]
+                    "هم می‌گیرند. فایل‌های بزرگ‌تر بدون محدودیت حجم، داخل تلگرام تحویل داده می‌شوند.\n\n"
+                    "گزینه‌ی «فقط تلگرام» یعنی هیچ فایلی روی سرور ذخیره نمی‌شود و لینک وب هم ساخته نمی‌شود؛ "
+                    "همه چیز مستقیم در تلگرام ارسال می‌شود.")
+            choices = [(size_label(v), v) for v in size_choices()]
         elif key == "expiry":
             text = prefix + "⏳ <b>انقضای پیشفرض فایلهای جدید</b>\n\nبعد از این مدت فایل و لینکهایش خودکار پاک میشوند."
             choices = [(expiry_label(v), v) for v in EXPIRY_CHOICES]
@@ -174,7 +181,7 @@ def create_setup_router(controller: Any) -> Router:
         config, error = controller.preview()
         lines = ["مرحله ۵ از ۵\n", "✅ <b>مرور و فعالسازی</b>", "",
                  f"🌐 {html.escape(current('ZM_PUBLIC_URL'))}",
-                 f"📦 {number('ZM_MAX_MB', 20)} MB · "
+                 f"📦 {size_label(number('ZM_MAX_MB', 20))} · "
                  f"⏳ {expiry_label(number('ZM_DEFAULT_EXPIRY_DAYS', 30))} · "
                  f"💾 {quota_text(number('ZM_TENANT_QUOTA_MB', 2048))}"]
         if error:

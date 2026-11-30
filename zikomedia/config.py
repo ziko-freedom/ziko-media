@@ -6,7 +6,9 @@
     ZM_DIR                blob storage directory (default <data dir>/files)
     ZM_BACKEND            storage backend (default and currently only: local)
     ZM_MAX_MB             web limit in MB: larger files stay in Telegram only (default 20, the public
-                          Bot API getFile limit; up to 2000 with a local Bot API server)
+                          Bot API getFile limit; up to 2000 with a local Bot API server).
+                          0 = disabled: every file is delivered through Telegram only; nothing is
+                          ever stored on this server or given a web download link.
     ZM_BOT_API_URL        local Bot API server, e.g. http://127.0.0.1:8081 (default: Telegram cloud)
     ZM_BOT_API_FILES      host directory of the local server's files (default <data dir>/bot-api)
     ZM_DEFAULT_EXPIRY_DAYS  default file lifetime in days, 0 = never (default 30)
@@ -117,7 +119,7 @@ class FilesConfig:
             storage_dir=storage_dir,
             db_path=data_dir / "files.sqlite3",
             backend=backend,
-            max_file_mb=min(integer("ZM_MAX_MB", web_cap, 1, LOCAL_BOT_API_LIMIT_MB), web_cap),
+            max_file_mb=min(integer("ZM_MAX_MB", web_cap, 0, LOCAL_BOT_API_LIMIT_MB), web_cap),
             default_expiry_days=default_expiry,
             max_expiry_days=max_expiry,
             tenant_quota_mb=integer("ZM_TENANT_QUOTA_MB", 2048, 0, 10_000_000),
