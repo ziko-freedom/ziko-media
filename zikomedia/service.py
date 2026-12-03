@@ -30,6 +30,8 @@ class PlatformHooks:
     list_bots: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
     set_bot_enabled: Callable[[int, bool], Awaitable[None]] | None = None
     notify_admins: Callable[[str], Awaitable[None]] | None = None
+    # (tenant_id, text) -> the bot's owner for tenant_id > 0, or every platform admin for 0.
+    notify_tenant: Callable[[int, str], Awaitable[None]] | None = None
 
 
 class FilesService:
@@ -146,6 +148,7 @@ class FilesService:
             await self.store.optimize()
         await self.store.prune()
         await self._check_disk_alert()
+        await self._notify_expiring_files()
         result = {"expired_blobs": len(expired), "removed_blobs": removed, "partial_uploads": leftovers,
                   "bot_api_cache_files": bot_api_swept}
         if any(result.values()):
@@ -175,6 +178,35 @@ class FilesService:
                     logger.warning("Disk-space admin alert failed", exc_info=True)
         else:
             self._last_disk_alert = 0.0  # back above the threshold: the next dip alerts again
+
+    EXPIRY_WARNING_HOURS = 24  # how far ahead of a file's own expiry its owner gets pushed a warning
+
+    async def _notify_expiring_files(self) -> None:
+        """Pushes one grouped warning per tenant for files expiring within EXPIRY_WARNING_HOURS,
+        instead of the owner only finding out by opening the web panel's "نزدیک انقضا" page.
+
+        Each file is warned about at most once (store.py::mark_expiry_notice_sent) -- renewing a
+        file's expiry (store.py::set_file_expiry) resets that, so it can warn again later.
+        """
+        hook = self.hooks.notify_tenant
+        if hook is None:
+            return
+        try:
+            grouped = await self.store.files_expiring_soon(within_hours=self.EXPIRY_WARNING_HOURS)
+        except Exception:
+            logger.warning("Expiry-warning lookup failed", exc_info=True)
+            return
+        for tenant_id, files in grouped.items():
+            lines = [f"⏳ {len(files)} فایل در {self.EXPIRY_WARNING_HOURS} ساعت آینده منقضی میشوند:", ""]
+            for _file_id, name, expires_at in files[:10]:
+                lines.append(f"• {name} — {expires_at[:16].replace('T', ' ')} UTC")
+            if len(files) > 10:
+                lines.append(f"… و {len(files) - 10} فایل دیگر")
+            try:
+                await hook(tenant_id, "\n".join(lines))
+            except Exception:
+                logger.info("Expiry warning delivery failed tenant_id=%s", tenant_id, exc_info=True)
+            await self.store.mark_expiry_notice_sent([f[0] for f in files])
 
     _BOT_API_CACHE_MAX_AGE_HOURS = 72
 
@@ -323,9 +355,28 @@ class FilesController:
                 except Exception:
                     logger.info("Admin alert delivery failed admin_id=%s", admin_id, exc_info=True)
 
+        async def notify_tenant(tenant_id: int, text: str) -> None:
+            bot = manager.master_bot
+            if bot is None:
+                return
+            if tenant_id == 0:
+                recipients = list(self.admin_ids)
+            else:
+                record = await registry.get(tenant_id)
+                # The bot may have been disconnected between the warning being queued and sent;
+                # that is not an error, just nobody left to tell.
+                recipients = [record.user_id] if record is not None else []
+            for chat_id in recipients:
+                try:
+                    await bot.send_message(chat_id=chat_id, text=text)
+                except Exception:
+                    logger.info("Tenant alert delivery failed tenant_id=%s chat_id=%s",
+                               tenant_id, chat_id, exc_info=True)
+
         service.hooks.list_bots = list_bots
         service.hooks.set_bot_enabled = set_bot_enabled
         service.hooks.notify_admins = notify_admins
+        service.hooks.notify_tenant = notify_tenant
 
     async def close(self) -> None:
         async with self._lock:

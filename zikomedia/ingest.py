@@ -6,11 +6,13 @@ import logging
 import mimetypes
 import re
 import unicodedata
-from dataclasses import dataclass
+
+from aiogram.exceptions import TelegramBadRequest
+
 from typing import Any
 
 from zikomedia.backend import StorageBackend, StorageError, TooLarge
-from zikomedia.store import FileRecord, TenantFiles
+from zikomedia.store import FileRecord, TenantFiles, tightest_cap
 
 logger = logging.getLogger("zikomedia.ingest")
 MB = 1024 * 1024
@@ -134,12 +136,14 @@ class Ingestor:
         settings = await files.settings()
         if settings.suspended or not settings.enabled:
             raise IngestError("suspended")
-        cap = settings.max_file_mb * MB  # owner limit; 0 = unlimited
+        cap_mb = tightest_cap(settings.max_file_mb, settings.plan_max_file_mb)
+        cap = cap_mb * MB  # owner limit combined with the active plan's ceiling; 0 = unlimited
         if cap and incoming.size is not None and incoming.size > cap:
-            raise IngestError("too_large", limit_mb=settings.max_file_mb)
+            raise IngestError("too_large", limit_mb=cap_mb)
         web_limit = settings.web_limit_mb * MB
         quota = settings.quota_mb * MB  # 0 = unlimited
-        per_user_quota = 0 if is_owner else settings.per_user_quota_mb * MB
+        per_user_quota = 0 if is_owner else (
+            tightest_cap(settings.per_user_quota_mb, settings.plan_per_user_quota_mb) * MB)
         expires_at = files.expiry_for(settings)
 
         async def keep_in_telegram(size: int | None) -> IngestResult:
@@ -191,9 +195,21 @@ class Ingestor:
         async with self._slots:
             try:
                 info = await bot.get_file(incoming.file_id)
-            except Exception as exc:
-                if "too big" in str(exc).lower():
+            except TelegramBadRequest as exc:
+                # Telegram's Bot API has no dedicated exception subclass for this; it is a
+                # TelegramBadRequest whose message happens to say so. Narrowing the except to
+                # this one aiogram class (not bare Exception) means an unrelated bad-request
+                # error can no longer be silently misread as "too big" and routed to
+                # keep_in_telegram -- it still logs and raises IngestError like any other case.
+                message = str(exc)
+                if "too big" in message.lower():
                     return await keep_in_telegram(incoming.size)
+                # Only the class name is logged, never the message: aiogram/aiohttp error text
+                # can embed the request URL, which contains the bot token (same rule as
+                # master.py::probe_token).
+                logger.warning("getFile failed tenant=%s error=%s", files.tenant_id, type(exc).__name__)
+                raise IngestError("telegram") from None
+            except Exception as exc:
                 logger.warning("getFile failed tenant=%s error=%s", files.tenant_id, type(exc).__name__)
                 raise IngestError("telegram") from None
             if info.file_size is not None and (info.file_size > web_limit or await over_quota(info.file_size)):

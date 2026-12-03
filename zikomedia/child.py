@@ -421,7 +421,8 @@ def create_child_router(*, bot_id: int, owner_id: int, controller: Any) -> Route
         _link, token = await store.create_bundle_link([int(i[0]) for i in items], created_by=owner_id)
         me = await bot.me()
         web_url = None
-        if all(int(i[3]) for i in items) and not await store.required_channels():
+        settings_now = await store.settings()
+        if settings_now.web_limit_mb > 0 and all(int(i[3]) for i in items) and not await store.required_channels():
             web_url = current.link_url(token)
         total = sum(int(i[2]) for i in items)
         lines = [f"📂 <b>{len(items)} فایل ذخیره شد</b> ({human_size(total)})", "",

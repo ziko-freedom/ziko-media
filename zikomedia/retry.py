@@ -25,7 +25,9 @@ _RETRYABLE_NAMES = ("TelegramNetworkError", "TelegramRetryAfter", "ClientConnect
 
 
 def _is_retryable(exc: BaseException) -> bool:
-    return any(name in type(exc).__name__ for name in _RETRYABLE_NAMES)
+    # Exact match on the class name (not a substring check): a substring match could be fooled by
+    # an unrelated exception class that happens to contain one of these names.
+    return type(exc).__name__ in _RETRYABLE_NAMES
 
 
 async def retry_telegram(

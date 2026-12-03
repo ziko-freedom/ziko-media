@@ -199,6 +199,127 @@ CREATE TABLE file_reactions (
 );
 CREATE INDEX ix_file_reactions_file ON file_reactions (tenant_id, file_id);
 """),
+    (6, """
+-- Manual, admin-activated subscription plans (card-to-card payment: the owner sends a receipt
+-- photo, an admin reviews it and activates/renews the plan by hand -- no payment gateway).
+-- Only quota_mb and default_expiry_days are wired into enforcement (store.py::TenantFiles);
+-- max_file_mb and per_user_quota_mb are kept here for display only in this first step, since
+-- their existing tenant_settings columns have no "unset" state distinguishable from "admin
+-- chose unlimited" (0 NOT NULL default) and changing that would alter behaviour for every
+-- tenant that never touched those fields -- a separate, explicit migration if ever wired in.
+CREATE TABLE plans (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    max_file_mb INTEGER NOT NULL DEFAULT 0 CHECK (max_file_mb >= 0),
+    quota_mb INTEGER NOT NULL DEFAULT 0 CHECK (quota_mb >= 0),
+    per_user_quota_mb INTEGER NOT NULL DEFAULT 0 CHECK (per_user_quota_mb >= 0),
+    default_expiry_days INTEGER NOT NULL DEFAULT 0 CHECK (default_expiry_days >= 0),
+    price_toman INTEGER NOT NULL DEFAULT 0 CHECK (price_toman >= 0),
+    duration_days INTEGER NOT NULL DEFAULT 30 CHECK (duration_days >= 0),  -- 0 = never expires
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    created_at TEXT NOT NULL
+);
+-- One active plan per tenant; re-activating (renewal or a different plan) replaces this row.
+CREATE TABLE tenant_plan (
+    tenant_id INTEGER PRIMARY KEY CHECK (tenant_id >= 0),
+    plan_id INTEGER NOT NULL REFERENCES plans(id),
+    activated_at TEXT NOT NULL,
+    expires_at TEXT,  -- NULL = never expires
+    activated_by INTEGER NOT NULL
+);
+CREATE TABLE payment_receipts (
+    id INTEGER PRIMARY KEY,
+    tenant_id INTEGER NOT NULL CHECK (tenant_id >= 0),
+    requested_by INTEGER NOT NULL,
+    plan_id INTEGER NOT NULL REFERENCES plans(id),
+    amount_toman INTEGER NOT NULL CHECK (amount_toman >= 0),
+    photo_file_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+    submitted_at TEXT NOT NULL,
+    reviewed_by INTEGER,
+    reviewed_at TEXT,
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX ix_receipts_status ON payment_receipts (status, submitted_at);
+CREATE INDEX ix_receipts_tenant ON payment_receipts (tenant_id, submitted_at);
+"""),
+    (7, """
+-- Indexed substring search over files.name, replacing the full per-tenant scan that
+-- `LIKE '%...%'` required (the leading wildcard makes the ix_files_tenant index useless for the
+-- name itself). The 'trigram' FTS5 tokenizer (SQLite >= 3.34) is chosen specifically because it
+-- supports genuine substring matching -- same semantics as the LIKE query it replaces, including
+-- underscores and non-ASCII (Persian) names -- unlike the default word tokenizers, which split on
+-- word boundaries and would silently change what a search matches.
+-- 'content' + 'content_rowid' make this an external-content table: no separate copy of the name
+-- is stored, only the trigram index; the triggers below keep it in sync with every INSERT,
+-- UPDATE and DELETE on `files` (soft-deletes only touch deleted_at, so they fire an UPDATE that
+-- reinserts the same name -- harmless, not a bug). store.py only queries this for terms of 3+
+-- characters: the trigram tokenizer itself has no matches below that length, so shorter terms
+-- keep using the original LIKE path to avoid silently losing results.
+CREATE VIRTUAL TABLE files_fts USING fts5(name, tokenize='trigram', content='files', content_rowid='id');
+INSERT INTO files_fts(rowid, name) SELECT id, name FROM files;
+CREATE TRIGGER files_fts_ai AFTER INSERT ON files BEGIN
+  INSERT INTO files_fts(rowid, name) VALUES (new.id, new.name);
+END;
+CREATE TRIGGER files_fts_ad AFTER DELETE ON files BEGIN
+  INSERT INTO files_fts(files_fts, rowid, name) VALUES('delete', old.id, old.name);
+END;
+CREATE TRIGGER files_fts_au AFTER UPDATE ON files BEGIN
+  INSERT INTO files_fts(files_fts, rowid, name) VALUES('delete', old.id, old.name);
+  INSERT INTO files_fts(rowid, name) VALUES (new.id, new.name);
+END;
+"""),
+    (8, """
+-- Whether an owner has already been PUSHED a warning (not just shown it in the web panel) that
+-- this file is about to expire. Reset to 0 whenever the expiry changes (store.py::set_file_expiry)
+-- so a renewed file can warn again later; a brand new file's default (0) needs no special case
+-- since it has never been warned about either.
+ALTER TABLE files ADD COLUMN expiry_notice_sent INTEGER NOT NULL DEFAULT 0 CHECK (expiry_notice_sent IN (0, 1));
+CREATE INDEX ix_files_expiry_notice ON files (expires_at) WHERE deleted_at IS NULL AND expiry_notice_sent = 0;
+"""),
+    (9, """
+-- The language a bot's user-facing messages are shown in (zikomedia/i18n.py). 'fa' is the
+-- default so every existing tenant and every new one with no explicit choice keeps EXACTLY
+-- today's behaviour (all strings were Persian before this column existed) -- this is a direct
+-- stored choice, not a fallback like quota_mb/default_expiry_days, since there is no
+-- "unset vs explicitly fa" distinction that matters here.
+ALTER TABLE tenant_settings ADD COLUMN language TEXT NOT NULL DEFAULT 'fa' CHECK (language IN ('fa', 'en'));
+"""),
+    (10, """
+-- Telegram's file_unique_id identifies the same underlying photo content across re-sends, chats
+-- and even different bots -- unlike file_id (already stored in photo_file_id), which can change
+-- for the same photo and is NOT a safe duplicate key. NULL for every receipt submitted before
+-- this column existed (never backfilled: the original photo is no longer available to recompute
+-- it from) -- find_receipts_by_photo() below treats NULL as "nothing to compare", exactly like
+-- every other platform default/fallback NULL in this schema.
+ALTER TABLE payment_receipts ADD COLUMN photo_unique_id TEXT;
+-- Finds every other receipt (any tenant, any status) for the same photo, regardless of which
+-- bot or tenant it was sent to -- a receipt reused across tenants is the exact risk this guards.
+CREATE INDEX ix_receipts_photo_unique_id ON payment_receipts (photo_unique_id) WHERE photo_unique_id IS NOT NULL;
+"""),
+    (11, """
+-- Public-facing content reports: anyone viewing a download link's landing page (web.py::landing)
+-- can flag the file, with no login required -- same trust level as submitting a download
+-- password, rate-limited the same way. Resolving a report never deletes the file by itself
+-- (that stays a deliberate, separate action by the bot owner/admin via the existing files
+-- panel): this table only tracks the report itself and whether someone has looked at it.
+CREATE TABLE content_reports (
+    id INTEGER PRIMARY KEY,
+    tenant_id INTEGER NOT NULL,
+    file_id INTEGER NOT NULL,
+    link_id INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    reporter_client TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'resolved', 'dismissed')),
+    reported_at TEXT NOT NULL,
+    resolved_by INTEGER,
+    resolved_at TEXT
+);
+CREATE INDEX ix_reports_status ON content_reports (status, reported_at);
+CREATE INDEX ix_reports_tenant ON content_reports (tenant_id, status);
+CREATE INDEX ix_reports_file ON content_reports (file_id);
+"""),
 )
 
 LATEST = MIGRATIONS[-1][0]

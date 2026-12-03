@@ -16,7 +16,7 @@ from pathlib import Path
 PANEL_FILE = "files-settings.json"
 PANEL_KEYS = frozenset({
     "ZM_ENABLED", "ZM_PUBLIC_URL", "ZM_MAX_MB",
-    "ZM_DEFAULT_EXPIRY_DAYS", "ZM_TENANT_QUOTA_MB",
+    "ZM_DEFAULT_EXPIRY_DAYS", "ZM_TENANT_QUOTA_MB", "ZM_CARD_NUMBER", "ZM_CARD_HOLDER",
 })
 
 

@@ -1029,7 +1029,9 @@ def interactive() -> int:
             target = backup_now(values)
             if target:
                 done(f"{target} ({human(target.stat().st_size)})")
-                warn("it contains bot-tokens.key: keep it private and off this server")
+                warn("it contains bot-tokens.key AND files-secret.key (download-link signing key): "
+                    "keep it private and off this server; anyone with this archive can decrypt every "
+                    "connected bot's token and forge valid download links")
             menu.pause()
         elif choice == 8:
             restore_menu(menu, values)

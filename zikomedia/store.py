@@ -6,6 +6,7 @@ always looked up together with that tenant_id, so an ID of another tenant behave
 an ID that does not exist. Only :meth:`FileStore.resolve_link` works across tenants, because a
 link token is itself the capability (it is stored only as a SHA-256 hash).
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -15,6 +16,7 @@ import hmac
 import logging
 import os
 import secrets
+import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -48,6 +50,13 @@ def parse_iso(value: str | None) -> datetime | None:
 
 def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _fts_phrase(term: str) -> str:
+    """Quotes ``term`` as a literal FTS5 phrase: no operator (AND/OR/NOT/*/column:) inside it is
+    ever interpreted as query syntax, only matched as literal text -- the only escaping FTS5
+    phrase syntax needs is doubling an embedded double-quote."""
+    return '"' + term.replace('"', '""') + '"'
 
 
 def hash_password(password: str) -> str:
@@ -104,6 +113,24 @@ class TenantSettings:
     web_limit_mb: int = 20  # files above this are kept in Telegram only (no web download);
                             # 0 = every file is kept in Telegram only, no file ever gets a web link
     per_user_quota_mb: int = 0  # 0 = unlimited; caps a non-owner uploader in "everyone" bots
+    plan_max_file_mb: int = 0  # the active plan's per-file ceiling; 0 = plan sets none. Combined
+                               # with max_file_mb by :func:`tightest_cap`, never a fallback for it:
+                               # max_file_mb's own 0/NULL means the owner chose unlimited (the web
+                               # panel writes exactly that on an empty field), so a plan replacing
+                               # it outright would silently start capping every bot whose owner
+                               # simply never typed a number.
+    plan_per_user_quota_mb: int = 0  # same idea, for per_user_quota_mb
+    language: str = "fa"  # zikomedia.i18n language code for this bot's user-facing messages
+
+
+def tightest_cap(*values: int) -> int:
+    """Combines 0-means-unlimited caps into the smallest positive one, or 0 if every value is 0.
+
+    Used to apply a plan's per-file/per-user ceiling IN ADDITION to a tenant's own setting,
+    without reinterpreting what either value's 0 already means on its own.
+    """
+    positives = [v for v in values if v > 0]
+    return min(positives) if positives else 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +183,51 @@ class LinkView:
     brand_name: str = ""
     items: tuple[FileRecord, ...] = ()  # every usable file of the link (one, or several for a bundle)
     telegram_only: bool = False  # forced join or a file above the web limit: deliver in Telegram
+
+
+@dataclass(frozen=True, slots=True)
+class PlanRecord:
+    id: int
+    name: str
+    max_file_mb: int  # display only for now; see migrations.py v6 comment
+    quota_mb: int
+    per_user_quota_mb: int  # display only for now; see migrations.py v6 comment
+    default_expiry_days: int
+    price_toman: int
+    duration_days: int  # 0 = never expires
+    active: bool
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReceiptRecord:
+    id: int
+    tenant_id: int
+    requested_by: int
+    plan_id: int
+    amount_toman: int
+    photo_file_id: str
+    photo_unique_id: str | None
+    status: str  # pending | approved | rejected
+    submitted_at: str
+    reviewed_by: int | None
+    reviewed_at: str | None
+    note: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReportRecord:
+    id: int
+    tenant_id: int
+    file_id: int
+    link_id: int
+    reason: str
+    detail: str
+    reporter_client: str
+    status: str  # pending | resolved | dismissed
+    reported_at: str
+    resolved_by: int | None
+    resolved_at: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +296,34 @@ class FileStore:
         self._conn: aiosqlite.Connection | None = None
         self._read_conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        # Short-TTL cache for TenantFiles.settings(): that call runs on every upload, download
+        # and panel page view (bot.py/web.py/child.py), so a repeated SELECT per request adds up
+        # under load even though it already uses the read-only connection (never blocked by the
+        # write lock). Explicitly invalidated by update_settings(); plan-admin operations that can
+        # affect many tenants at once (set_plan_active/set_plan_limits/review_receipt) clear the
+        # whole cache instead of tracking which tenants to target. The short TTL alone already
+        # bounds staleness even if an invalidation path is ever missed.
+        self._settings_cache: dict[int, tuple[TenantSettings, float]] = {}
+        self._settings_cache_ttl = 2.0  # seconds
+
+    def _settings_cache_get(self, tenant_id: int) -> TenantSettings | None:
+        cached = self._settings_cache.get(tenant_id)
+        if cached is None:
+            return None
+        settings, cached_at = cached
+        if time.monotonic() - cached_at > self._settings_cache_ttl:
+            del self._settings_cache[tenant_id]
+            return None
+        return settings
+
+    def _settings_cache_put(self, tenant_id: int, settings: TenantSettings) -> None:
+        self._settings_cache[tenant_id] = (settings, time.monotonic())
+
+    def _settings_cache_invalidate(self, tenant_id: int) -> None:
+        self._settings_cache.pop(tenant_id, None)
+
+    def _settings_cache_clear(self) -> None:
+        self._settings_cache.clear()
 
     # ------------------------------------------------------------------ lifecycle
     async def initialize(self) -> None:
@@ -351,6 +451,255 @@ class FileStore:
         """Lets SQLite refresh its query-planner statistics (cheap; recommended periodically)."""
         await self._require().execute("PRAGMA optimize")
 
+    # ------------------------------------------------------------------ plans (admin, platform-wide)
+    @staticmethod
+    def _plan_from_row(row: Any) -> PlanRecord:
+        return PlanRecord(
+            id=row["id"], name=row["name"], max_file_mb=row["max_file_mb"], quota_mb=row["quota_mb"],
+            per_user_quota_mb=row["per_user_quota_mb"], default_expiry_days=row["default_expiry_days"],
+            price_toman=row["price_toman"], duration_days=row["duration_days"],
+            active=bool(row["active"]), created_at=row["created_at"])
+
+    async def create_plan(
+        self, *, name: str, max_file_mb: int = 0, quota_mb: int = 0, per_user_quota_mb: int = 0,
+        default_expiry_days: int = 0, price_toman: int = 0, duration_days: int = 30, actor: str,
+    ) -> PlanRecord:
+        name = " ".join(str(name).split())
+        if not name or len(name) > 64:
+            raise ValueError("plan name must be 1 to 64 characters")
+        for key, value in (("max_file_mb", max_file_mb), ("quota_mb", quota_mb),
+                          ("per_user_quota_mb", per_user_quota_mb),
+                          ("default_expiry_days", default_expiry_days),
+                          ("price_toman", price_toman), ("duration_days", duration_days)):
+            if int(value) < 0:
+                raise ValueError(f"{key} must not be negative")
+        now = self.now()
+
+        async def work(conn: aiosqlite.Connection) -> int:
+            async with conn.execute(
+                "INSERT INTO plans (name, max_file_mb, quota_mb, per_user_quota_mb, default_expiry_days, "
+                "price_toman, duration_days, active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?) "
+                "RETURNING id",
+                (name, int(max_file_mb), int(quota_mb), int(per_user_quota_mb), int(default_expiry_days),
+                 int(price_toman), int(duration_days), now)) as cur:
+                plan_id = (await cur.fetchone())["id"]
+            await conn.execute(
+                "INSERT INTO audit (tenant_id, actor, action, target, detail, at) VALUES (?, ?, ?, ?, ?, ?)",
+                (MASTER_SCOPE, actor[:64], "plan.create", str(plan_id), name[:500], now))
+            return int(plan_id)
+        plan_id = await self._tx(work)
+        plan = await self.get_plan(plan_id)
+        assert plan is not None
+        return plan
+
+    async def list_plans(self, *, active_only: bool = False) -> list[PlanRecord]:
+        sql = "SELECT * FROM plans"
+        if active_only:
+            sql += " WHERE active = 1"
+        sql += " ORDER BY price_toman ASC, id ASC"
+        return [self._plan_from_row(r) for r in await self._fetchall(sql)]
+
+    async def get_plan(self, plan_id: int) -> PlanRecord | None:
+        row = await self._fetchone("SELECT * FROM plans WHERE id = ?", (int(plan_id),))
+        return self._plan_from_row(row) if row is not None else None
+
+    async def set_plan_active(self, plan_id: int, active: bool, *, actor: str) -> bool:
+        """Hides or restores a plan from new assignment; tenants already on it keep its limits
+        until an admin moves them to a different plan -- deactivating is not retroactive."""
+        now = self.now()
+
+        async def work(conn: aiosqlite.Connection) -> bool:
+            async with conn.execute(
+                "UPDATE plans SET active = ? WHERE id = ? RETURNING id", (int(active), int(plan_id))) as cur:
+                changed = await cur.fetchone() is not None
+            if changed:
+                await conn.execute(
+                    "INSERT INTO audit (tenant_id, actor, action, target, detail, at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (MASTER_SCOPE, actor[:64], "plan.active", str(plan_id), str(int(active)), now))
+            return changed
+        changed = bool(await self._tx(work))
+        if changed:
+            self._settings_cache_clear()  # may affect every tenant currently on this plan
+        return changed
+
+    async def set_plan_limits(
+        self, plan_id: int, *, max_file_mb: int, per_user_quota_mb: int, actor: str,
+    ) -> PlanRecord | None:
+        """Sets the plan's optional per-file / per-user ceilings (0 = plan adds no ceiling on
+        that axis; the tenant's own setting, if any, still applies on its own). Retroactive by
+        design, unlike quota_mb/duration: a size ceiling is a feature limit of the plan itself,
+        not something a tenant pays to keep after the admin changes the plan's terms."""
+        for key, value in (("max_file_mb", max_file_mb), ("per_user_quota_mb", per_user_quota_mb)):
+            if int(value) < 0:
+                raise ValueError(f"{key} must not be negative")
+        now = self.now()
+
+        async def work(conn: aiosqlite.Connection) -> bool:
+            async with conn.execute(
+                "UPDATE plans SET max_file_mb = ?, per_user_quota_mb = ? WHERE id = ? RETURNING id",
+                (int(max_file_mb), int(per_user_quota_mb), int(plan_id))) as cur:
+                changed = await cur.fetchone() is not None
+            if changed:
+                await conn.execute(
+                    "INSERT INTO audit (tenant_id, actor, action, target, detail, at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (MASTER_SCOPE, actor[:64], "plan.limits", str(plan_id),
+                     f"max_file_mb={max_file_mb} per_user_quota_mb={per_user_quota_mb}", now))
+            return changed
+        changed = await self._tx(work)
+        if changed:
+            self._settings_cache_clear()  # retroactive: may affect every tenant on this plan
+        return await self.get_plan(plan_id) if changed else None
+
+    # ------------------------------------------------------------------ payment receipts (admin review)
+    @staticmethod
+    def _receipt_from_row(row: Any) -> ReceiptRecord:
+        return ReceiptRecord(
+            id=row["id"], tenant_id=row["tenant_id"], requested_by=row["requested_by"],
+            plan_id=row["plan_id"], amount_toman=row["amount_toman"], photo_file_id=row["photo_file_id"],
+            photo_unique_id=row["photo_unique_id"] if "photo_unique_id" in row.keys() else None,
+            status=row["status"], submitted_at=row["submitted_at"],
+            reviewed_by=row["reviewed_by"], reviewed_at=row["reviewed_at"], note=row["note"])
+
+    async def list_pending_receipts(self) -> list[ReceiptRecord]:
+        rows = await self._fetchall(
+            "SELECT * FROM payment_receipts WHERE status = 'pending' ORDER BY submitted_at ASC")
+        return [self._receipt_from_row(r) for r in rows]
+
+    async def get_receipt(self, receipt_id: int) -> ReceiptRecord | None:
+        row = await self._fetchone("SELECT * FROM payment_receipts WHERE id = ?", (int(receipt_id),))
+        return self._receipt_from_row(row) if row is not None else None
+
+    async def find_receipts_by_photo(self, photo_unique_id: str | None, *,
+                                     exclude_id: int | None = None) -> list[ReceiptRecord]:
+        """Every OTHER receipt (any tenant, any status) for the same photo content, newest first
+        -- so a reviewing admin can be warned that a receipt photo was already used, including
+        across different child bots/tenants (the exact reuse this is meant to catch). Returns
+        [] for ``None`` (nothing to compare: either an old receipt predating this column, or the
+        submission path did not supply one) -- never raises, never blocks submission itself."""
+        if not photo_unique_id:
+            return []
+        rows = await self._fetchall(
+            "SELECT * FROM payment_receipts WHERE photo_unique_id = ? AND id != ? "
+            "ORDER BY submitted_at DESC", (photo_unique_id, int(exclude_id or 0)))
+        return [self._receipt_from_row(r) for r in rows]
+
+    async def review_receipt(
+        self, receipt_id: int, *, approved: bool, reviewed_by: int, note: str = "",
+    ) -> ReceiptRecord | None:
+        """Approves or rejects a pending receipt. Approval activates/renews the tenant's plan in
+        the SAME transaction as the receipt's status change, so a crash between the two can never
+        leave an "approved" receipt whose plan was never actually granted."""
+        now = self.now()
+        note = str(note)[:500]
+
+        async def work(conn: aiosqlite.Connection) -> Any:
+            async with conn.execute(
+                "UPDATE payment_receipts SET status = ?, reviewed_by = ?, reviewed_at = ?, note = ? "
+                "WHERE id = ? AND status = 'pending' RETURNING *",
+                ("approved" if approved else "rejected", int(reviewed_by), now, note, int(receipt_id))) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                return None  # already reviewed, or does not exist: indistinguishable
+            if approved:
+                async with conn.execute(
+                    "SELECT duration_days FROM plans WHERE id = ?", (row["plan_id"],)) as cur:
+                    plan_row = await cur.fetchone()
+                duration_days = int(plan_row["duration_days"]) if plan_row is not None else 0
+                expires_at = (iso(self.clock() + timedelta(days=duration_days))
+                             if duration_days > 0 else None)
+                await conn.execute(
+                    "INSERT INTO tenant_plan (tenant_id, plan_id, activated_at, expires_at, activated_by) "
+                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant_id) DO UPDATE SET "
+                    "plan_id = excluded.plan_id, activated_at = excluded.activated_at, "
+                    "expires_at = excluded.expires_at, activated_by = excluded.activated_by",
+                    (row["tenant_id"], row["plan_id"], now, expires_at, int(reviewed_by)))
+            await conn.execute(
+                "INSERT INTO audit (tenant_id, actor, action, target, detail, at) VALUES (?, ?, ?, ?, ?, ?)",
+                (row["tenant_id"], f"admin:{reviewed_by}",
+                 "receipt.approve" if approved else "receipt.reject", str(receipt_id), note, now))
+            return self._receipt_from_row(row)
+        result = await self._tx(work)
+        if result is not None and approved:
+            self._settings_cache_invalidate(result.tenant_id)  # this tenant's plan just changed
+        return result
+
+    # ------------------------------------------------------------------ content reports (public)
+    @staticmethod
+    def _report_from_row(row: Any) -> ReportRecord:
+        return ReportRecord(
+            id=row["id"], tenant_id=row["tenant_id"], file_id=row["file_id"], link_id=row["link_id"],
+            reason=row["reason"], detail=row["detail"], reporter_client=row["reporter_client"],
+            status=row["status"], reported_at=row["reported_at"],
+            resolved_by=row["resolved_by"], resolved_at=row["resolved_at"])
+
+    async def file_report(
+        self, *, tenant_id: int, file_id: int, link_id: int, reason: str,
+        detail: str = "", reporter_client: str = "",
+    ) -> ReportRecord:
+        """Records a public report against a file, from the download landing page -- no login
+        required, same trust level as submitting a download password. Never deletes or disables
+        the file by itself: that stays a deliberate, separate action by the bot owner/admin."""
+        reason = str(reason).strip()[:64]
+        if not reason:
+            raise ValueError("reason is required")
+        now = self.now()
+
+        async def work(conn: aiosqlite.Connection) -> int:
+            async with conn.execute(
+                "INSERT INTO content_reports (tenant_id, file_id, link_id, reason, detail, "
+                "reporter_client, reported_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                (int(tenant_id), int(file_id), int(link_id), reason, str(detail)[:500],
+                 str(reporter_client)[:64], now)) as cur:
+                report_id = (await cur.fetchone())["id"]
+            await conn.execute(
+                "INSERT INTO audit (tenant_id, actor, action, target, detail, at) VALUES (?, ?, ?, ?, ?, ?)",
+                (int(tenant_id), "public:report", "report.submit", str(file_id), reason, now))
+            return int(report_id)
+        report_id = await self._tx(work)
+        row = await self._fetchone("SELECT * FROM content_reports WHERE id = ?", (report_id,))
+        assert row is not None
+        return self._report_from_row(row)
+
+    async def list_pending_reports(self, *, tenant_id: int | None = None) -> list[ReportRecord]:
+        """Every pending report, newest first, optionally restricted to one tenant (a bot owner
+        sees only their own bot's reports; a platform admin passes None to see every tenant's)."""
+        if tenant_id is None:
+            rows = await self._fetchall(
+                "SELECT * FROM content_reports WHERE status = 'pending' ORDER BY reported_at DESC")
+        else:
+            rows = await self._fetchall(
+                "SELECT * FROM content_reports WHERE status = 'pending' AND tenant_id = ? "
+                "ORDER BY reported_at DESC", (int(tenant_id),))
+        return [self._report_from_row(r) for r in rows]
+
+    async def get_report(self, report_id: int) -> ReportRecord | None:
+        row = await self._fetchone("SELECT * FROM content_reports WHERE id = ?", (int(report_id),))
+        return self._report_from_row(row) if row is not None else None
+
+    async def resolve_report(
+        self, report_id: int, *, resolved_by: int, dismiss: bool = False,
+    ) -> ReportRecord | None:
+        """Marks a report as handled ('resolved') or not actionable ('dismissed'). Returns None
+        if it was already resolved/dismissed or does not exist (indistinguishable, same pattern
+        as review_receipt) -- never touches the reported file itself."""
+        now = self.now()
+
+        async def work(conn: aiosqlite.Connection) -> Any:
+            async with conn.execute(
+                "UPDATE content_reports SET status = ?, resolved_by = ?, resolved_at = ? "
+                "WHERE id = ? AND status = 'pending' RETURNING *",
+                ("dismissed" if dismiss else "resolved", int(resolved_by), now, int(report_id))) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                return None
+            await conn.execute(
+                "INSERT INTO audit (tenant_id, actor, action, target, detail, at) VALUES (?, ?, ?, ?, ?, ?)",
+                (row["tenant_id"], f"admin:{resolved_by}",
+                 "report.dismiss" if dismiss else "report.resolve",
+                 str(report_id), str(row["file_id"]), now))
+            return self._report_from_row(row)
+        return await self._tx(work)
+
     # ------------------------------------------------------------------ public links
     async def resolve_link(self, token: str) -> LinkView:
         row = await self._fetchone(
@@ -462,6 +811,36 @@ class FileStore:
         rows = await self._fetchall("SELECT id, storage_key FROM blobs WHERE refcount = 0")
         return [(r["id"], r["storage_key"]) for r in rows]
 
+    async def files_expiring_soon(self, *, within_hours: int = 24) -> dict[int, list[tuple[int, str, str]]]:
+        """Not-yet-deleted, not-yet-warned files (across every tenant) that expire within
+        ``within_hours``, grouped by tenant_id -> [(file_id, name, expires_at), ...].
+
+        Does NOT mark them as warned itself -- see :meth:`mark_expiry_notice_sent`, which the
+        caller calls only after actually attempting delivery, so a crash between the two can
+        never silently mark a file "warned" that nobody was actually told about.
+        """
+        now = self.now()
+        cutoff = iso(self.clock() + timedelta(hours=within_hours))
+        rows = await self._fetchall(
+            "SELECT tenant_id, id, name, expires_at FROM files WHERE deleted_at IS NULL "
+            "AND expiry_notice_sent = 0 AND expires_at IS NOT NULL AND expires_at > ? AND expires_at <= ? "
+            "ORDER BY tenant_id, expires_at ASC", (now, cutoff))
+        grouped: dict[int, list[tuple[int, str, str]]] = {}
+        for row in rows:
+            grouped.setdefault(row["tenant_id"], []).append((row["id"], row["name"], row["expires_at"]))
+        return grouped
+
+    async def mark_expiry_notice_sent(self, file_ids: Iterable[int]) -> None:
+        ids = [int(i) for i in file_ids]
+        if not ids:
+            return
+        placeholders = ",".join("?" * len(ids))
+
+        async def work(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                f"UPDATE files SET expiry_notice_sent = 1 WHERE id IN ({placeholders})", ids)  # noqa: S608
+        await self._tx(work)
+
     async def forget_blobs(self, blob_ids: Iterable[int]) -> list[int]:
         """Deletes blob rows that are still unreferenced; returns the IDs actually removed.
 
@@ -486,17 +865,35 @@ class FileStore:
         return list(await self._tx(work))
 
     async def prune(self, *, download_days: int = 365, audit_days: int = 365) -> None:
+        """Deletes rows past retention, in bounded batches (not one unbounded DELETE per table):
+        a single multi-million-row DELETE would hold the global write lock (``_tx``'s own
+        ``asyncio.Lock``) for its whole duration, blocking every upload/download/panel write in
+        the process for that long. Each batch is its own short transaction instead."""
         now = self.clock()
+        jobs = [
+            ("login_tokens", "expires_at <= ? OR used_at IS NOT NULL", (iso(now),)),
+            ("sessions", "expires_at <= ? OR revoked_at IS NOT NULL",
+             (iso(now - timedelta(days=1)),)),
+            ("downloads", "at <= ?", (iso(now - timedelta(days=download_days)),)),
+            ("audit", "at <= ?", (iso(now - timedelta(days=audit_days)),)),
+        ]
+        for table, where, params in jobs:
+            await self._prune_table_in_batches(table, where, params)
 
-        async def work(conn: aiosqlite.Connection) -> None:
-            await conn.execute("DELETE FROM login_tokens WHERE expires_at <= ? OR used_at IS NOT NULL",
-                               (iso(now),))
-            await conn.execute("DELETE FROM sessions WHERE expires_at <= ? OR revoked_at IS NOT NULL",
-                               (iso(now - timedelta(days=1)),))
-            await conn.execute("DELETE FROM downloads WHERE at <= ?",
-                               (iso(now - timedelta(days=download_days)),))
-            await conn.execute("DELETE FROM audit WHERE at <= ?", (iso(now - timedelta(days=audit_days)),))
-        await self._tx(work)
+    _PRUNE_BATCH_SIZE = 2000
+    _PRUNE_MAX_BATCHES = 500  # a hard stop (1M rows/table/call): never loop forever on one table
+
+    async def _prune_table_in_batches(self, table: str, where: str, params: Sequence[Any]) -> None:
+        for _ in range(self._PRUNE_MAX_BATCHES):
+            async def work(conn: aiosqlite.Connection) -> int:
+                cur = await conn.execute(
+                    f"DELETE FROM {table} WHERE rowid IN "  # noqa: S608 - table is one of 4 fixed literals above
+                    f"(SELECT rowid FROM {table} WHERE {where} LIMIT ?)",  # noqa: S608
+                    (*params, self._PRUNE_BATCH_SIZE))
+                return cur.rowcount
+            deleted = await self._tx(work)
+            if deleted < self._PRUNE_BATCH_SIZE:
+                return
 
     # ------------------------------------------------------------------ panel auth
     async def issue_login_token(self, *, user_id: int, scope: int) -> str:
@@ -605,7 +1002,9 @@ class FileStore:
                 "INSERT INTO audit (tenant_id, actor, action, target, detail, at) VALUES (0, ?, ?, ?, ?, ?)",
                 ("system", "tenant.purge", str(tid), f"{len(blobs)} blob(s)", self.now()))
             return blobs
-        return list(await self._tx(work))
+        result = list(await self._tx(work))
+        self._settings_cache_invalidate(tid)  # a reconnected bot must never see the old owner's settings
+        return result
 
     # ------------------------------------------------------------------ platform-wide views
     async def tenant_ids(self) -> list[int]:
@@ -659,14 +1058,54 @@ class TenantFiles:
         self.tenant_id = tenant_id
 
     # ------------------------------------------------------------------ settings
-    async def settings(self) -> TenantSettings:
-        row = await self.store._fetchone("SELECT * FROM tenant_settings WHERE tenant_id = ?", (self.tenant_id,))
-        d = self.store.defaults
-        if row is None:
-            return TenantSettings(self.tenant_id, True, False, "owner", 0, d["default_expiry_days"],
-                                  d["quota_mb"], "", True, None, None, None, web_limit_mb=d["max_file_mb"])
+    async def _effective_defaults(self) -> dict[str, int]:
+        """Platform defaults (``store.defaults``), overridden by this tenant's active plan for the
+        two fields whose tenant_settings column already has a real "unset" state (NULL) distinct
+        from "explicitly set to 0/unlimited": quota_mb and default_expiry_days. An explicit
+        tenant_settings value (see settings() below) still wins over the plan, same as it already
+        wins over the platform default today -- a plan only replaces the *fallback*, never an
+        admin's own choice.
 
-        return TenantSettings(
+        Deliberately NOT filtered to active plans: see :meth:`FileStore.set_plan_active` -- an
+        admin deactivating a plan stops new tenants from being put on it, but must not silently
+        shrink the quota of someone who already paid for it.
+
+        Also carries the plan's max_file_mb/per_user_quota_mb (``plan_max_file_mb``/
+        ``plan_per_user_quota_mb`` keys, 0 if there is no plan) -- these are NOT a fallback like
+        quota_mb/default_expiry_days above; :meth:`settings` passes them through as-is for
+        :func:`tightest_cap` to combine with the tenant's own setting at the point of use.
+        """
+        d = dict(self.store.defaults)
+        d["plan_max_file_mb"] = 0
+        d["plan_per_user_quota_mb"] = 0
+        plan_row = await self.store._fetchone(
+            "SELECT p.quota_mb, p.default_expiry_days, p.max_file_mb, p.per_user_quota_mb "
+            "FROM tenant_plan tp "
+            "JOIN plans p ON p.id = tp.plan_id "
+            "WHERE tp.tenant_id = ? AND (tp.expires_at IS NULL OR tp.expires_at > ?)",
+            (self.tenant_id, self.store.now()))
+        if plan_row is not None:
+            d["quota_mb"] = plan_row["quota_mb"]
+            d["default_expiry_days"] = plan_row["default_expiry_days"]
+            d["plan_max_file_mb"] = plan_row["max_file_mb"]
+            d["plan_per_user_quota_mb"] = plan_row["per_user_quota_mb"]
+        return d
+
+    async def settings(self) -> TenantSettings:
+        cached = self.store._settings_cache_get(self.tenant_id)
+        if cached is not None:
+            return cached
+        row = await self.store._fetchone("SELECT * FROM tenant_settings WHERE tenant_id = ?", (self.tenant_id,))
+        d = await self._effective_defaults()
+        if row is None:
+            result = TenantSettings(self.tenant_id, True, False, "owner", 0, d["default_expiry_days"],
+                                    d["quota_mb"], "", True, None, None, None, web_limit_mb=d["max_file_mb"],
+                                    plan_max_file_mb=d["plan_max_file_mb"],
+                                    plan_per_user_quota_mb=d["plan_per_user_quota_mb"])
+            self.store._settings_cache_put(self.tenant_id, result)
+            return result
+
+        result = TenantSettings(
             tenant_id=self.tenant_id, enabled=bool(row["enabled"]), suspended=bool(row["suspended"]),
             upload_policy=row["upload_policy"],
             max_file_mb=row["max_file_mb"] or 0,
@@ -678,11 +1117,16 @@ class TenantFiles:
             custom_quota_mb=row["quota_mb"], protect_content=bool(row["protect_content"]),
             autodelete_seconds=int(row["autodelete_seconds"]), web_limit_mb=d["max_file_mb"],
             per_user_quota_mb=int(row["per_user_quota_mb"]) if "per_user_quota_mb" in row.keys() else 0,
+            plan_max_file_mb=d["plan_max_file_mb"],
+            plan_per_user_quota_mb=d["plan_per_user_quota_mb"],
+            language=row["language"] if "language" in row.keys() else "fa",
         )
+        self.store._settings_cache_put(self.tenant_id, result)
+        return result
 
     _SETTING_FIELDS = frozenset({"enabled", "suspended", "upload_policy", "max_file_mb",
                                  "default_expiry_days", "quota_mb", "brand_name", "delete_original",
-                                 "protect_content", "autodelete_seconds", "per_user_quota_mb"})
+                                 "protect_content", "autodelete_seconds", "per_user_quota_mb", "language"})
 
     async def update_settings(self, actor: str, **changes: Any) -> TenantSettings:
         unknown = set(changes) - self._SETTING_FIELDS
@@ -690,6 +1134,10 @@ class TenantFiles:
             raise ValueError(f"unknown settings: {', '.join(sorted(unknown))}")
         if "upload_policy" in changes and changes["upload_policy"] not in ("owner", "everyone"):
             raise ValueError("upload_policy must be owner or everyone")
+        if "language" in changes:
+            from zikomedia.i18n import SUPPORTED_LANGUAGES
+            if changes["language"] not in SUPPORTED_LANGUAGES:
+                raise ValueError(f"language must be one of {', '.join(SUPPORTED_LANGUAGES)}")
         for key in ("max_file_mb", "quota_mb", "per_user_quota_mb"):  # 0 = unlimited, None = platform default
             if key in changes and changes[key] is not None and int(changes[key]) < 0:
                 raise ValueError(f"{key} must not be negative")
@@ -721,11 +1169,64 @@ class TenantFiles:
                 (tid, actor[:64], "settings.update", "",
                  ", ".join(f"{k}={v}" for k, v in sorted(changes.items()))[:500], now))
         await self.store._tx(work)
+        self.store._settings_cache_invalidate(tid)
         return await self.settings()
+
+    # ------------------------------------------------------------------ plans (owner-facing)
+    async def current_plan(self) -> tuple[PlanRecord, str | None] | None:
+        """This tenant's active plan and its expiry (ISO string, or None = never expires), or
+        None if no plan is active (never raises; an expired/deactivated plan is treated the same
+        as "no plan" when it comes to EXPIRY, but a plan an admin later deactivated still shows
+        here and still counts in :meth:`_effective_defaults` -- see that method's docstring."""
+        row = await self.store._fetchone(
+            "SELECT tp.expires_at, p.* FROM tenant_plan tp JOIN plans p ON p.id = tp.plan_id "
+            "WHERE tp.tenant_id = ? AND (tp.expires_at IS NULL OR tp.expires_at > ?)",
+            (self.tenant_id, self.store.now()))
+        if row is None:
+            return None
+        return self.store._plan_from_row(row), row["expires_at"]
+
+    async def submit_receipt(
+        self, *, requested_by: int, plan_id: int, amount_toman: int, photo_file_id: str,
+        photo_unique_id: str | None = None,
+    ) -> ReceiptRecord:
+        """Records a card-to-card payment receipt as pending; an admin reviews it later with
+        :meth:`FileStore.review_receipt`. Does not touch the tenant's plan by itself.
+
+        ``photo_unique_id`` (Telegram's stable identifier for the photo's actual content, as
+        opposed to ``photo_file_id`` which can change for the same photo) is stored only to let
+        :meth:`FileStore.find_receipts_by_photo` warn a reviewing admin that the same photo was
+        already submitted elsewhere -- never used to reject or block submission by itself."""
+        plan = await self.store.get_plan(plan_id)
+        if plan is None or not plan.active:
+            raise NotFound("plan not found")
+        if int(amount_toman) < 0:
+            raise ValueError("amount_toman must not be negative")
+        photo_file_id = str(photo_file_id).strip()
+        if not photo_file_id:
+            raise ValueError("photo_file_id is required")
+        photo_unique_id = (str(photo_unique_id).strip() or None) if photo_unique_id else None
+        now = self.store.now()
+        tid = self.tenant_id
+
+        async def work(conn: aiosqlite.Connection) -> int:
+            async with conn.execute(
+                "INSERT INTO payment_receipts (tenant_id, requested_by, plan_id, amount_toman, "
+                "photo_file_id, photo_unique_id, submitted_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                (tid, int(requested_by), int(plan_id), int(amount_toman), photo_file_id,
+                 photo_unique_id, now)) as cur:
+                receipt_id = (await cur.fetchone())["id"]
+            await self._audit(conn, f"user:{requested_by}", "receipt.submit", str(receipt_id),
+                              f"plan={plan_id} amount={amount_toman}")
+            return int(receipt_id)
+        receipt_id = await self.store._tx(work)
+        receipt = await self.store.get_receipt(receipt_id)
+        assert receipt is not None
+        return receipt
 
     # ------------------------------------------------------------------ usage & users
     async def uploader_usage(self, uploader_id: int) -> int:
-        """Bytes of this user's own files actually stored on this server (their share of the bot's
+        """Bytes of th
         disk quota). Telegram-only files are excluded: they use no server disk at all. A best-effort
         number: cross-user deduplication savings are not split back out per uploader."""
         row = await self.store._fetchone(
@@ -909,10 +1410,17 @@ class TenantFiles:
         elif status == "expiring":
             where.append("f.deleted_at IS NULL AND f.expires_at IS NOT NULL AND f.expires_at > ?")
             params.append(now)
-        if query:
+        term = query.strip()[:100]
+        if len(term) >= 3:
+            # Indexed substring search (migrations.py v7); the trigram tokenizer itself has no
+            # matches below 3 characters, so shorter terms fall through to the LIKE path below
+            # instead of silently returning nothing.
+            where.append("f.id IN (SELECT rowid FROM files_fts WHERE files_fts MATCH ?)")
+            params.append(_fts_phrase(term))
+        elif term:
             where.append("f.name LIKE ? ESCAPE '\\'")
-            escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            params.append(f"%{escaped[:100]}%")
+            escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params.append(f"%{escaped}%")
         if kind in KINDS:
             where.append("f.kind = ?")
             params.append(kind)
@@ -935,7 +1443,8 @@ class TenantFiles:
 
         async def work(conn: aiosqlite.Connection) -> bool:
             async with conn.execute(
-                "UPDATE files SET expires_at = ? WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
+                "UPDATE files SET expires_at = ?, expiry_notice_sent = 0 "
+                "WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
                 (expires_at, int(file_id), tid)) as cur:
                 changed = cur.rowcount == 1
             if changed:

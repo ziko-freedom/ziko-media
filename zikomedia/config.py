@@ -19,6 +19,8 @@
     ZM_MAX_PARALLEL_DOWNLOADS  concurrent downloads per client IP (default 4)
     ZM_TRUST_PROXY        1 when a reverse proxy on 127.0.0.1 sets X-Forwarded-For (default 1)
     ZM_CLEANUP_SECONDS    cleanup interval (default 600)
+    ZM_CARD_NUMBER        card-to-card payment card number shown to an owner upgrading a plan (default empty = payment flow hidden)
+    ZM_CARD_HOLDER        name shown alongside ZM_CARD_NUMBER (default empty)
 """
 from __future__ import annotations
 
@@ -60,6 +62,8 @@ class FilesConfig:
     secret_key: bytes = field(default=b"", repr=False)
     bot_api_url: str = ""
     bot_api_files: Path | None = None
+    card_number: str = ""
+    card_holder: str = ""
 
     @property
     def secure_cookies(self) -> bool:
@@ -111,6 +115,12 @@ class FilesConfig:
         max_expiry = integer("ZM_MAX_EXPIRY_DAYS", 365, 1, 3650)
         if default_expiry > max_expiry:
             raise FilesConfigError("ZM_DEFAULT_EXPIRY_DAYS exceeds ZM_MAX_EXPIRY_DAYS")
+        card_number = "".join(get("ZM_CARD_NUMBER", "").split())  # digits/dashes; spaces just for display
+        if card_number and (len(card_number) > 32 or not all(ch.isdigit() or ch == "-" for ch in card_number)):
+            raise FilesConfigError("ZM_CARD_NUMBER must contain only digits and dashes (max 32 characters)")
+        card_holder = " ".join(get("ZM_CARD_HOLDER", "").split())
+        if len(card_holder) > 64:
+            raise FilesConfigError("ZM_CARD_HOLDER must be at most 64 characters")
         return cls(
             enabled=enabled,
             public_url=public_url,
@@ -131,6 +141,8 @@ class FilesConfig:
             trust_proxy=get("ZM_TRUST_PROXY", "1") == "1",
             trusted_proxies=_networks(get("ZM_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")),
             cleanup_seconds=integer("ZM_CLEANUP_SECONDS", 600, 30, 86400),
+            card_number=card_number,
+            card_holder=card_holder,
         )
 
     def with_secret(self, key: bytes) -> FilesConfig:

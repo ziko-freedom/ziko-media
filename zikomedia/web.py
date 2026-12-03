@@ -96,7 +96,8 @@ CSS += "".join(f".w{i}{{width:{i}%}}" for i in range(0, 101))
 NAV = [("overview", "", "📊 داشبورد"), ("files", "files", "🗂 فایل‌ها"), ("links", "links", "🔗 لینک‌ها"),
        ("users", "users", "👥 کاربران"), ("bots", "bots", "🤖 ربات‌های زیرمجموعه"),
        ("storage", "storage", "💾 فضای ذخیره‌سازی"), ("analytics", "analytics", "📈 آمار دانلود"),
-       ("expiration", "expiration", "⏳ انقضا"), ("settings", "settings", "⚙️ تنظیمات"),
+       ("expiration", "expiration", "⏳ انقضا"), ("reports", "reports", "🚩 گزارش‌های تخلف"),
+       ("settings", "settings", "⚙️ تنظیمات"),
        ("logs", "logs", "📜 گزارش رویدادها"), ("security", "security", "🛡 امنیت")]
 
 
@@ -167,6 +168,11 @@ class FilesWeb:
         self.password_ip_limiter = SlidingWindow(30, window=600)
         self.password_slots = Concurrency(_PASSWORD_CONCURRENCY)
         self.login_limiter = SlidingWindow(20, window=600)
+        # Public, no-login content reports: bounded the same way as the password form above --
+        # per-link (a flood of reports against one file) AND per-client (a flood across many
+        # different files/links from the same visitor).
+        self.report_limiter = SlidingWindow(5, window=600)
+        self.report_ip_limiter = SlidingWindow(15, window=600)
         self.parallel = Concurrency(cfg.max_parallel_downloads)
         self.resume: dict[tuple[int, str], float] = {}
         # One-time reveal of a just-created link's full URL (it is shown nowhere else — only the
@@ -275,9 +281,10 @@ class FilesWeb:
             reason = ("برای دریافت این فایل باید در کانال‌های ربات عضو باشید؛ ربات عضویت را بررسی می‌کند."
                       if any(i.web_downloadable for i in items) else
                       "این فایل بزرگ است و مستقیم داخل تلگرام تحویل داده می‌شود (بدون محدودیت حجم).")
+            report_link = f"<p class=muted><a href='/d/{e(token)}/report' rel=nofollow>🚩 گزارش این فایل</a></p>"
             return self.public_page(title, f"<div class=box>{brand}<h1>📄 {e(title)}</h1><table>{table}</table>"
                                            f"<p class=muted>{e(reason)}</p>"
-                                           f"{tg_button or '<p class=bad>ربات در دسترس نیست.</p>'}</div>")
+                                           f"{tg_button or '<p class=bad>ربات در دسترس نیست.</p>'}</div>{report_link}")
         error = "<p class=bad>رمز نادرست است.</p>" if request.query.get("e") == "1" else ""
         granted = not view.password_hash or self.grant_ok(link.id, request.cookies.get(COOKIE_GRANT, ""))
         if not granted:
@@ -295,8 +302,9 @@ class FilesWeb:
                 for n, i in enumerate(items))
             action = f"<table>{entries}</table>"
         alt = f"<p></p>{tg_button}" if tg_button and granted else ""
+        report_link = f"<p class=muted><a href='/d/{e(token)}/report' rel=nofollow>🚩 گزارش این فایل</a></p>"
         return self.public_page(title, f"<div class=box>{brand}<h1>📄 {e(title)}</h1>"
-                                       f"<table>{table}</table><p></p>{action}{alt}</div>")
+                                       f"<table>{table}</table><p></p>{action}{alt}</div>{report_link}")
 
     async def password(self, request: web.Request) -> web.StreamResponse:
         token = request.match_info["token"]
@@ -333,6 +341,70 @@ class FilesWeb:
                                secure=self.svc.config.secure_cookies, samesite="Lax")
             raise response
         raise web.HTTPSeeOther(f"/d/{token}?e=1")
+
+    # ------------------------------------------------------------------ public content report
+    REPORT_REASONS = (
+        ("spam", "اسپم یا تبلیغات ناخواسته"),
+        ("malware", "فایل مخرب یا ناامن"),
+        ("copyright", "نقض مالکیت/کپی‌رایت"),
+        ("illegal", "محتوای غیرقانونی"),
+        ("other", "دلیل دیگر"),
+    )
+
+    async def report_form(self, request: web.Request) -> web.StreamResponse:
+        token = request.match_info["token"]
+        if not TOKEN_RE.fullmatch(token):
+            return self.state_page("not_found")
+        view = await self.store.resolve_link(token)
+        if view.state != "ok" or view.file is None:
+            return self.state_page(view.state)
+        sent = request.query.get("sent") == "1"
+        if sent:
+            body = ("<div class=box><h1>🚩 گزارش ثبت شد</h1>"
+                   "<p class=muted>از گزارش شما سپاسگزاریم؛ مدیر این ربات بررسی می‌کند.</p>"
+                   f"<p></p><a class=ghost href='/d/{e(token)}'>↩️ بازگشت به فایل</a></div>")
+            return self.public_page("گزارش ثبت شد", body)
+        options = "".join(f"<option value={value}>{e(label)}</option>" for value, label in self.REPORT_REASONS)
+        body = (f"<div class=box><h1>🚩 گزارش این فایل</h1>"
+               f"<p class=muted>{e(view.file.name)}</p>"
+               f"<form method=post><div class=field><label>دلیل گزارش</label>"
+               f"<select name=reason required>{options}</select></div>"
+               "<div class=field><label>توضیح (اختیاری)</label>"
+               "<textarea name=detail maxlength=500 rows=3></textarea></div>"
+               "<button class=dl type=submit>ارسال گزارش</button></form>"
+               f"<p></p><a class=ghost href='/d/{e(token)}'>↩️ انصراف</a></div>")
+        return self.public_page("گزارش این فایل", body)
+
+    async def report(self, request: web.Request) -> web.StreamResponse:
+        token = request.match_info["token"]
+        if not TOKEN_RE.fullmatch(token):
+            return self.state_page("not_found")
+        view = await self.store.resolve_link(token)
+        if view.state != "ok" or view.file is None or view.link is None:
+            return self.state_page(view.state)
+        client = self.client(request)
+        if not self.report_limiter.allow((view.link.id, client)):
+            raise web.HTTPTooManyRequests(text="Too many reports for this link; try again later")
+        if not self.report_ip_limiter.allow(client):
+            raise web.HTTPTooManyRequests(text="Too many reports; try again later")
+        form = await request.post()
+        reason = str(form.get("reason", "")).strip()
+        if reason not in dict(self.REPORT_REASONS):
+            raise web.HTTPSeeOther(f"/d/{token}/report")
+        detail = str(form.get("detail", ""))[:500]
+        await self.store.file_report(
+            tenant_id=view.file.tenant_id, file_id=view.file.id, link_id=view.link.id,
+            reason=reason, detail=detail, reporter_client=self.client_tag(request))
+        hook = self.svc.hooks.notify_tenant
+        if hook is not None:
+            try:
+                reason_label = dict(self.REPORT_REASONS).get(reason, reason)
+                await hook(view.file.tenant_id,
+                          f"🚩 گزارش جدید روی فایل «{view.file.name}»: {reason_label}. "
+                          "از پنل وب (/panel/reports) بررسی کنید.")
+            except Exception:
+                logger.info("Report notification failed tenant_id=%s", view.file.tenant_id, exc_info=True)
+        raise web.HTTPSeeOther(f"/d/{token}/report?sent=1")
 
     async def raw(self, request: web.Request) -> web.StreamResponse:
         token = request.match_info["token"]
@@ -459,10 +531,11 @@ class FilesWeb:
     async def health_json(self, _request: web.Request) -> web.Response:
         """Machine-readable health, with no session/CSRF required: an external uptime monitor
         (UptimeRobot and the like) or the operator's own CLI needs this reachable without a
-        one-time Telegram login link. Deliberately reports no secrets and no per-tenant detail."""
+        one-time Telegram login link. Deliberately reports no secrets, no per-tenant detail, and
+        no fleet-size or version fingerprint either -- an uptime monitor only needs status/db_ok/
+        disk_ok and the HTTP status code; anything beyond that is reconnaissance value handed to
+        anyone who finds this URL, for no operational benefit."""
         import json as _json
-
-        from zikomedia import __version__
 
         db_ok = True
         try:
@@ -475,16 +548,10 @@ class FilesWeb:
         except Exception:
             disk_free_mb = -1
         disk_ok = disk_free_mb < 0 or disk_free_mb >= 256  # same margin LocalBackend itself enforces
-        bots = await self.bots()
         body = {
             "status": "ok" if db_ok and disk_ok else "degraded",
-            "version": __version__,
-            "files_enabled": True,
             "db_ok": db_ok,
             "disk_ok": disk_ok,
-            "disk_free_mb": disk_free_mb,
-            "bots_total": len(bots),
-            "bots_enabled": sum(1 for b in bots if b["enabled"]),
         }
         return web.json_response(body, status=200 if body["status"] == "ok" else 503,
                                  dumps=lambda v: _json.dumps(v, ensure_ascii=False))
@@ -807,6 +874,52 @@ class FilesWeb:
                          tools=await self.selector(session, tenant, "/panel/users"),
                          flash=e(request.query.get("done", "")))
 
+
+    async def reports_page(self, request: web.Request) -> web.Response:
+        session = await self.session(request)
+        tenant = self.tenant_of(session, request.query.get("tenant"))
+        reports = await self.store.list_pending_reports(tenant_id=None if session.is_master else tenant)
+        reason_labels = dict(self.REPORT_REASONS)
+        rows = ""
+        for r in reports:
+            # include_deleted=True: a reported file may already have been removed by the time an
+            # admin reviews the report, but the report must still show which file it was about.
+            file_record = await self.svc.for_tenant(r.tenant_id).get_file(r.file_id, include_deleted=True)
+            name = e(file_record.name) if file_record is not None else f"فایل #{r.file_id}"
+            detail = f"<br><span class=muted>{e(r.detail)}</span>" if r.detail else ""
+            rows += (f"<tr><td>{short_time(r.reported_at)}</td>"
+                     f"<td><a href='/panel/files/{r.file_id}?tenant={r.tenant_id}'>{name}</a></td>"
+                     f"<td>{e(reason_labels.get(r.reason, r.reason))}{detail}</td>"
+                     f"<td><form method=post action='/panel/reports/resolve' class=inline>{self.csrf(session)}"
+                     f"<input type=hidden name=tenant value={tenant}><input type=hidden name=report value={r.id}>"
+                     "<input type=hidden name=action value=resolve>"
+                     "<button class=ghost type=submit>بررسی شد</button></form>"
+                     f"<form method=post action='/panel/reports/resolve' class=inline>{self.csrf(session)}"
+                     f"<input type=hidden name=tenant value={tenant}><input type=hidden name=report value={r.id}>"
+                     "<input type=hidden name=action value=dismiss>"
+                     "<button class=ghost type=submit>رد گزارش</button></form></td></tr>")
+        body = ("<div class=box><table><tr><th>تاریخ</th><th>فایل</th><th>دلیل</th><th></th></tr>"
+                f"{rows or '<tr><td colspan=4 class=muted>گزارشی در انتظار نیست.</td></tr>'}</table></div>")
+        return self.page(session, "reports", "گزارش‌های تخلف", body,
+                         tools=await self.selector(session, tenant, "/panel/reports"),
+                         flash=e(request.query.get("done", "")))
+
+    async def do_resolve_report(self, request: web.Request) -> web.StreamResponse:
+        session = await self.session(request)
+        data = await self.form(request, session)
+        tenant = self.tenant_of(session, data.get("tenant"))
+        report_id = str(data.get("report", "")).strip()
+        action = str(data.get("action", "")).strip()
+        if not is_uint(report_id) or action not in {"resolve", "dismiss"}:
+            raise self.back("/panel/reports", tenant, "درخواست نامعتبر بود.")
+        report = await self.store.get_report(int(report_id))
+        if report is None or (not session.is_master and report.tenant_id != tenant):
+            raise self.back("/panel/reports", tenant, "این گزارش پیدا نشد.")
+        result = await self.store.resolve_report(
+            int(report_id), resolved_by=session.user_id, dismiss=action == "dismiss")
+        done = "گزارش بررسی‌شده علامت‌گذاری شد." if result is not None and action == "resolve" else (
+            "گزارش رد شد." if result is not None else "این گزارش قبلاً رسیدگی شده بود.")
+        raise self.back("/panel/reports", tenant, done)
     async def bots_page(self, request: web.Request) -> web.Response:
         session = await self.session(request)
         if not session.is_master:
@@ -1188,6 +1301,8 @@ def create_app(service: Any) -> web.Application:
     r.add_post("/d/{token}", w.password)
     r.add_route("GET", "/d/{token}/raw", w.raw)
     r.add_route("HEAD", "/d/{token}/raw", w.raw)
+    r.add_get("/d/{token}/report", w.report_form)
+    r.add_post("/d/{token}/report", w.report)
     r.add_get("/panel/login", w.login)
     r.add_post("/panel/login", w.login_confirm)
     r.add_get("/panel/signed-out", w.signed_out)
@@ -1202,6 +1317,8 @@ def create_app(service: Any) -> web.Application:
     r.add_post("/panel/links/revoke", w.do_revoke)
     r.add_get("/panel/users", w.users_page)
     r.add_post("/panel/users/ban", w.do_ban)
+    r.add_get("/panel/reports", w.reports_page)
+    r.add_post("/panel/reports/resolve", w.do_resolve_report)
     r.add_get("/panel/bots", w.bots_page)
     r.add_post("/panel/bots/toggle", w.do_bot_toggle)
     r.add_post("/panel/tenants/suspend", w.do_tenant_suspend)

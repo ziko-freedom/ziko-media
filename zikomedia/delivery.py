@@ -17,18 +17,20 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from zikomedia.i18n import t
 from zikomedia.store import FileRecord
 
 logger = logging.getLogger("zikomedia.delivery")
 
-STATE_TEXT = {
-    "not_found": "❌ این لینک پیدا نشد.",
-    "revoked": "⛔️ این لینک باطل شده است.",
-    "deleted": "🗑 این فایل حذف شده است.",
-    "expired": "⌛️ مهلت این لینک تمام شده است.",
-    "exhausted": "🚫 سقف دانلود این لینک پر شده است.",
-    "suspended": "⏸ این سرویس موقتاً غیرفعال است.",
-    "banned": "⛔️ دسترسی شما به این ربات مسدود شده است.",
+# link/file state -> i18n key (zikomedia/i18n.py)
+STATE_KEYS = {
+    "not_found": "state.not_found",
+    "revoked": "state.revoked",
+    "deleted": "state.deleted",
+    "expired": "state.expired",
+    "exhausted": "state.exhausted",
+    "suspended": "state.suspended",
+    "banned": "state.banned",
 }
 JOINED = {"creator", "administrator", "member"}
 SENDERS = {  # kind -> (bot method, argument name)
@@ -108,9 +110,11 @@ async def missing_channels(bot: Any, channels: list[dict[str, Any]], user_id: in
     return missing
 
 
-def join_keyboard(channels: list[dict[str, Any]], token: str) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(text=f"📢 عضویت در {c['title'][:40]}", url=c["invite_url"])] for c in channels]
-    rows.append([InlineKeyboardButton(text="✅ عضو شدم", callback_data=JoinCB(token=token).pack())])
+def join_keyboard(channels: list[dict[str, Any]], token: str, lang: str = "fa") -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text=t("delivery.join_button", lang, title=c["title"][:40]),
+                                  url=c["invite_url"])] for c in channels]
+    rows.append([InlineKeyboardButton(text=t("delivery.joined_button", lang),
+                                      callback_data=JoinCB(token=token).pack())])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -147,29 +151,30 @@ async def deliver(bot: Any, service: Any, *, tenant_id: int, chat_id: int, user_
                   password_ok: bool = False) -> str:
     """Delivers the files of ``token`` in Telegram. Returns ok, join, password, banned or a link state."""
     files = service.for_tenant(tenant_id)
+    settings = await files.settings()  # fetched early: .language is needed for every reply below
     if not await files.touch_user(user_id):
-        await bot.send_message(chat_id, STATE_TEXT["banned"])
+        await bot.send_message(chat_id, t(STATE_KEYS["banned"], settings.language))
         return "banned"
     view = await service.store.resolve_link(token)
     if view.link is None or view.link.tenant_id != tenant_id:  # a link of another bot is unknown here
-        await bot.send_message(chat_id, STATE_TEXT["not_found"])
+        await bot.send_message(chat_id, t(STATE_KEYS["not_found"], settings.language))
         return "not_found"
     if view.state != "ok":
-        await bot.send_message(chat_id, STATE_TEXT.get(view.state, STATE_TEXT["not_found"]))
+        key = STATE_KEYS.get(view.state, STATE_KEYS["not_found"])
+        await bot.send_message(chat_id, t(key, settings.language))
         return view.state
     channels = await files.required_channels()
     missing = await missing_channels(bot, channels, user_id) if channels else []
     if missing:
         await bot.send_message(chat_id, "🔒 برای دریافت فایل، اول در این کانال‌ها عضو شوید و بعد «✅ عضو شدم» را بزنید:",
-                               reply_markup=join_keyboard(missing, token))
+                               reply_markup=join_keyboard(missing, token, settings.language))
         return "join"
     if view.password_hash and not password_ok:
         await bot.send_message(chat_id, "🔒 این لینک رمز دارد. رمز را بفرستید (انصراف: /cancel).")
         return "password"
     if not await service.store.start_download(view.link.id):
-        await bot.send_message(chat_id, STATE_TEXT["exhausted"])
+        await bot.send_message(chat_id, t(STATE_KEYS["exhausted"], settings.language))
         return "exhausted"
-    settings = await files.settings()
     sent: list[int] = []
     total = 0
     for item in view.items:

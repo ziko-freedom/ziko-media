@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"  # weekly: catch newly-disclosed CVEs in pinned deps even with no new commits
 
 permissions:
   contents: read

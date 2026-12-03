@@ -260,8 +260,9 @@ async def test_health_endpoint_needs_no_login(tmp_path: Path) -> None:
         body = await resp.json()
         assert body["status"] == "ok"
         assert body["db_ok"] is True and body["disk_ok"] is True
-        assert body["bots_total"] == 1 and body["bots_enabled"] == 1  # the fixture's one fake bot
-        assert "version" in body
+        # No fleet size or version fingerprint on this unauthenticated endpoint -- an uptime
+        # monitor only needs status/db_ok/disk_ok and the HTTP status code (see health_json).
+        assert set(body) == {"status", "db_ok", "disk_ok"}
     finally:
         await client.close()
         await svc.store.close()
@@ -454,6 +455,126 @@ async def test_forced_join_moves_web_links_to_telegram(tmp_path: Path) -> None:
     try:
         assert "t.me/a_bot?start=" in await (await client.get(f"/d/{token}")).text()
         assert (await client.get(f"/d/{token}/raw", allow_redirects=False)).status == 303
+    finally:
+        await client.close()
+        await svc.store.close()
+
+
+async def test_report_form_shows_the_file_name(tmp_path: Path) -> None:
+    svc, client, _ = await client_for(tmp_path)
+    file = await store_blob(svc, 101, DATA, name="report-me.pdf")
+    _link, token = await svc.for_tenant(101).create_link(file.id, created_by=7)
+    try:
+        page = await client.get(f"/d/{token}/report")
+        assert page.status == 200
+        body = await page.text()
+        assert "report-me.pdf" in body
+        assert "دلیل گزارش" in body
+    finally:
+        await client.close()
+        await svc.store.close()
+
+
+async def test_submitting_a_report_notifies_the_bot_owner(tmp_path: Path) -> None:
+    svc, client, _ = await client_for(tmp_path)
+    notified: list[tuple[int, str]] = []
+
+    async def notify_tenant(tenant_id: int, text: str) -> None:
+        notified.append((tenant_id, text))
+
+    svc.hooks.notify_tenant = notify_tenant
+    file = await store_blob(svc, 101, DATA, name="report-me.pdf")
+    _link, token = await svc.for_tenant(101).create_link(file.id, created_by=7)
+    try:
+        resp = await client.post(f"/d/{token}/report", data={"reason": "spam", "detail": "looks fake"},
+                                 allow_redirects=False)
+        assert resp.status == 303 and "sent=1" in resp.headers["Location"]
+        assert len(notified) == 1 and notified[0][0] == 101
+        assert "report-me.pdf" in notified[0][1]
+
+        pending = await svc.store.list_pending_reports()
+        assert len(pending) == 1
+        assert pending[0].reason == "spam" and pending[0].detail == "looks fake"
+        assert pending[0].file_id == file.id and pending[0].tenant_id == 101
+    finally:
+        await client.close()
+        await svc.store.close()
+
+
+async def test_an_invalid_reason_is_rejected(tmp_path: Path) -> None:
+    svc, client, _ = await client_for(tmp_path)
+    file = await store_blob(svc, 101, DATA, name="f.pdf")
+    _link, token = await svc.for_tenant(101).create_link(file.id, created_by=7)
+    try:
+        resp = await client.post(f"/d/{token}/report", data={"reason": "not-a-real-reason"},
+                                 allow_redirects=False)
+        assert resp.status == 303 and "sent=1" not in resp.headers["Location"]
+        assert await svc.store.list_pending_reports() == []
+    finally:
+        await client.close()
+        await svc.store.close()
+
+
+async def test_report_submissions_for_one_link_are_rate_limited(tmp_path: Path) -> None:
+    svc, client, _ = await client_for(tmp_path)
+    file = await store_blob(svc, 101, DATA, name="f.pdf")
+    _link, token = await svc.for_tenant(101).create_link(file.id, created_by=7)
+    try:
+        for _ in range(5):
+            await client.post(f"/d/{token}/report", data={"reason": "spam"}, allow_redirects=False)
+        sixth = await client.post(f"/d/{token}/report", data={"reason": "spam"}, allow_redirects=False)
+        assert sixth.status == 429
+    finally:
+        await client.close()
+        await svc.store.close()
+
+
+async def test_an_admin_can_see_and_resolve_a_pending_report(tmp_path: Path) -> None:
+    svc, client, _ = await client_for(tmp_path)
+    file = await store_blob(svc, 101, DATA, name="offending.pdf")
+    _link, token = await svc.for_tenant(101).create_link(file.id, created_by=7)
+    try:
+        await client.post(f"/d/{token}/report", data={"reason": "malware"}, allow_redirects=False)
+        csrf = await login(svc, client, user_id=7, tenant_id=101)
+
+        page = await client.get("/panel/reports?tenant=101")
+        assert page.status == 200
+        body = await page.text()
+        assert "offending.pdf" in body
+
+        pending = await svc.store.list_pending_reports()
+        report_id = pending[0].id
+        resolve = await client.post("/panel/reports/resolve",
+                                    data={"csrf": csrf, "tenant": "101", "report": str(report_id),
+                                          "action": "resolve"},
+                                    allow_redirects=False)
+        assert resolve.status == 303
+        assert await svc.store.list_pending_reports() == []
+        resolved = await svc.store.get_report(report_id)
+        assert resolved is not None and resolved.status == "resolved" and resolved.resolved_by == 7
+    finally:
+        await client.close()
+        await svc.store.close()
+
+
+async def test_a_child_owner_cannot_resolve_another_tenants_report(tmp_path: Path) -> None:
+    svc, client, _ = await client_for(tmp_path)
+    file = await store_blob(svc, 202, DATA, name="other-tenant.pdf")
+    _link, token = await svc.for_tenant(202).create_link(file.id, created_by=9)
+    try:
+        await client.post(f"/d/{token}/report", data={"reason": "spam"}, allow_redirects=False)
+        csrf = await login(svc, client, user_id=7, tenant_id=101)  # owner of a DIFFERENT bot
+        pending = await svc.store.list_pending_reports()
+        report_id = pending[0].id
+        resolve = await client.post("/panel/reports/resolve",
+                                    data={"csrf": csrf, "tenant": "101", "report": str(report_id),
+                                          "action": "resolve"},
+                                    allow_redirects=False)
+        assert resolve.status == 303
+        # The report must still be pending: a child owner's own tenant_id=101 cannot touch a
+        # report that belongs to tenant 202.
+        still_pending = await svc.store.get_report(report_id)
+        assert still_pending is not None and still_pending.status == "pending"
     finally:
         await client.close()
         await svc.store.close()

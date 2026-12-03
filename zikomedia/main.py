@@ -51,7 +51,7 @@ async def run() -> None:
         dp.include_router(create_master_router(
             registry=registry, manager=manager, controller=controller,
             admin_ids=settings.admin_ids, master_bot_id=me.id,
-            probe=lambda token: probe_token(token, factory)))
+            probe=lambda token: probe_token(token, factory), data_dir=settings.data_dir))
         await bot.delete_webhook(drop_pending_updates=False)
         await bot.set_my_commands([
             BotCommand(command="start", description="منوی اصلی"),

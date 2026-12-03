@@ -25,6 +25,7 @@ from zikomedia.delivery import (
     CommentCB, JoinCB, ReactCB, ViewDeleteCB, deliver, links_text, telegram_link, view_panel_keyboard,
     view_panel_text,
 )
+from zikomedia.i18n import t
 from zikomedia.ingest import IngestError, extract
 from zikomedia.ratelimit import SlidingWindow
 from zikomedia.store import FileRecord, verify_password
@@ -40,16 +41,18 @@ logger = logging.getLogger("zikomedia.bot")
 
 MEDIA = F.document | F.video | F.audio | F.voice | F.animation | F.video_note | F.photo | F.sticker
 
-ERRORS = {
-    "too_large": "❌ حجم فایل بیشتر از حد مجاز است (حداکثر {limit_mb} مگابایت).",
-    "quota": "❌ فضای ذخیره‌سازی این ربات پر شده است (سقف {quota_mb} مگابایت). چند فایل قدیمی را حذف کنید.",
-    "suspended": "⛔️ سرویس فایل این ربات موقتاً غیرفعال است.",
-    "telegram": "⚠️ دریافت فایل از تلگرام انجام نشد. چند لحظه بعد دوباره بفرستید.",
-    "storage": "⚠️ ذخیره‌ی فایل انجام نشد. لطفاً دوباره تلاش کنید.",
-    "empty": "❌ فایل خالی است.",
-    "unsupported": "❌ این نوع پیام پشتیبانی نمی‌شود. سند، ویدیو، صدا، عکس، استیکر یا GIF بفرستید.",
-    "banned": "⛔️ دسترسی شما به سرویس فایل این ربات مسدود شده است.",
-    "rate": "⏳ تعداد ارسال‌ها زیاد است. یک دقیقه صبر کنید.",
+# Error code -> i18n key (zikomedia/i18n.py); the {limit_mb}/{quota_mb} placeholders are filled by
+# ``t()`` from ``exc.info``, same as the dict of raw templates this replaces.
+ERROR_KEYS = {
+    "too_large": "error.too_large",
+    "quota": "error.quota",
+    "suspended": "error.suspended",
+    "telegram": "error.telegram",
+    "storage": "error.storage",
+    "empty": "error.empty",
+    "unsupported": "error.unsupported",
+    "banned": "error.banned",
+    "rate": "error.rate",
 }
 
 
@@ -90,11 +93,15 @@ class _Allowed(BaseFilter):
 
 
 async def link_urls(service: Any, bot: Any, tenant_id: int, file: FileRecord, token: str) -> tuple[str, str | None]:
-    """(Telegram delivery link, web link or None). The web link exists only for files stored on this
-    server, when the bot has no forced-join channels (membership can only be checked in Telegram)."""
+    """(Telegram delivery link, web link or None). The web link exists only when the admin's
+    current policy still allows it (web_limit_mb > 0 -- 0 means Telegram-only for everyone,
+    even for a file that was stored locally back when a higher limit was in effect), for files
+    stored on this server, when the bot has no forced-join channels (checkable only in Telegram)."""
     me = await bot.me()
     web = None
-    if file.web_downloadable and not await service.for_tenant(tenant_id).required_channels():
+    tenant = service.for_tenant(tenant_id)
+    settings = await tenant.settings()
+    if settings.web_limit_mb > 0 and file.web_downloadable and not await tenant.required_channels():
         web = service.link_url(token)
     return telegram_link(me.username or "", token), web
 
@@ -331,6 +338,10 @@ def create_files_router(provider: Any, *, tenant_id: int, owner_ids: frozenset[i
         who = f"@{sender.username}" if sender and sender.username else f"آیدی {user_id}"
         note = (f"💬 <b>نظر جدید</b> درباره‌ی <b>{html.escape(record.name)}</b> (#{record.id})\n"
                f"از {html.escape(who)}:\n\n{html.escape(text)}")
+        # Recorded BEFORE trying delivery: if no admin is reachable right now (none has started
+        # this bot's chat yet, or all have blocked it), the comment's own text must still be
+        # readable later -- it must never exist only inside a Telegram message nobody got.
+        await files().audit(f"user:{user_id}", "comment", str(record.id), text)
         delivered = False
         for admin_id in owner_ids:
             try:
@@ -346,30 +357,31 @@ def create_files_router(provider: Any, *, tenant_id: int, owner_ids: frozenset[i
     async def on_file(message: Message, bot: Any) -> None:
         user_id = message.from_user.id  # type: ignore[union-attr]
         incoming = extract(message)
-        if incoming is None:
-            await message.reply(ERRORS["unsupported"])
-            return
         store = files()
+        settings = await store.settings()  # needed for .language before any reply below
+        if incoming is None:
+            await message.reply(t("error.unsupported", settings.language))
+            return
         if not await store.touch_user(user_id):
-            await message.reply(ERRORS["banned"])
+            await message.reply(t("error.banned", settings.language))
             return
         limiter.limit = service.config.uploads_per_minute
         if not limiter.allow(user_id):
-            await message.reply(ERRORS["rate"])
+            await message.reply(t("error.rate", settings.language))
             return
-        status = await message.reply("⏳ در حال دریافت و ذخیره‌ی فایل…")
+        status = await message.reply(t("bot.receiving", settings.language))
         try:
             result = await service.ingestor.ingest(bot, store, incoming, uploader_id=user_id,
                                                    is_owner=user_id in owner_ids)
         except IngestError as exc:
-            await _edit(bot, status, ERRORS.get(exc.code, ERRORS["storage"]).format(**exc.info))
+            key = ERROR_KEYS.get(exc.code, "error.storage")
+            await _edit(bot, status, t(key, settings.language, **exc.info))
             return
         except Exception:
             logger.exception("File ingestion failed tenant=%s", tenant_id)
-            await _edit(bot, status, ERRORS["storage"])
+            await _edit(bot, status, t("error.storage", settings.language))
             return
         await store.touch_user(user_id, uploaded=True)
-        settings = await store.settings()
         deleted = False
         if settings.delete_original:
             try:

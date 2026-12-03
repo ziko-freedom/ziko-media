@@ -34,7 +34,9 @@ WIZARD_NEXT = {"size": "expiry", "expiry": "quota", "quota": "review"}
 
 
 class SetupCB(CallbackData, prefix="zfs"):
-    action: str  # home | wizard | toggle | url | pick | set | check | panel | apply
+    action: str  # home | wizard | toggle | url | pick | set | check | panel | apply | plans |
+                 # plan_new | plan_toggle | plan_limits | receipts | receipt | receipt_approve |
+                 # receipt_reject | card
     key: str = ""
     value: int = 0
     wiz: int = 0
@@ -42,6 +44,28 @@ class SetupCB(CallbackData, prefix="zfs"):
 
 class SetupStates(StatesGroup):
     url = State()
+    plan_new = State()
+    card = State()
+    plan_limits = State()
+
+
+PLAN_CREATE_HELP = (
+    "➕ <b>پلن جدید</b>\n\n"
+    "یک پیام با این فرمت بفرستید (هر مقدار با <code>|</code> جدا شود):\n"
+    "<code>نام پلن | قیمت به تومان | سهمیه به MB | مدت به روز</code>\n\n"
+    "مثال:\n<code>پلن طلایی | 150000 | 20480 | 30</code>\n\n"
+    "سهمیه ۰ = نامحدود، مدت ۰ = بدون انقضا (پلن تا غیرفعال شدن توسط مدیر باقی میماند).\n"
+    "برای انصراف /cancel."
+)
+
+PLAN_LIMITS_HELP = (
+    "📏 <b>سقف اختیاری این پلن</b>\n\n"
+    "علاوه بر سهمیه کل، میتوانید سقف هر فایل و سقف هر کاربر (در رباتهای «همهی کاربران») را هم "
+    "برای این پلن تعیین کنید. این سقفها، در کنار تنظیمات خودِ ربات، به صورت سختگیرانهتر اعمال "
+    "میشوند (نه جایگزین آن).\n\n"
+    "دو عدد با <code>|</code> جدا بفرستید (MB؛ ۰ = این پلن سقفی اضافه نمیکند):\n"
+    "<code>سقف هر فایل | سقف هر کاربر</code>\n\nمثال: <code>500 | 0</code>\nبرای انصراف /cancel."
+)
 
 
 def normalize_url(text: str) -> tuple[str | None, str | None]:
@@ -137,6 +161,7 @@ def create_setup_router(controller: Any) -> Router:
             + ("" if number("ZM_MAX_MB", 20) == 0 else " (بزرگ‌ترها در تلگرام)"),
             f"⏳ انقضای پیشفرض: {expiry_label(number('ZM_DEFAULT_EXPIRY_DAYS', 30))}",
             f"💾 سهمیه هر ربات: {quota_text(number('ZM_TENANT_QUOTA_MB', 2048))}",
+            f"💳 کارت پرداخت: {('<code>' + html.escape(current('ZM_CARD_NUMBER')) + '</code>') if current('ZM_CARD_NUMBER') else '— تنظیم نشده'}",
         ]
         if controller.last_error:
             lines += ["", f"⚠️ {html.escape(controller.last_error)}"]
@@ -148,11 +173,14 @@ def create_setup_router(controller: Any) -> Router:
         rows += [
             [button("🌐 آدرس عمومی", "url"), button("📦 سقف لینک وب", "pick", key="size")],
             [button("⏳ انقضا", "pick", key="expiry"), button("💾 سهمیه", "pick", key="quota")],
+            [button("💳 کارت پرداخت", "card")],
         ]
         if url:
             rows.append([button("🩺 بررسی اتصال", "check")])
         if running:
             rows.append([button("🖥 ورود به پنل وب", "panel")])
+        if running:
+            rows.append([button("📦 پلنها", "plans"), button("🧾 رسیدهای در انتظار", "receipts")])
         return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
     def picker(key: str, wiz: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -220,6 +248,49 @@ def create_setup_router(controller: Any) -> Router:
                 "لینکها به شکل <code>https://دامنه/d/…</code> ساخته میشوند. برای انصراف /cancel.",
                 InlineKeyboardMarkup(inline_keyboard=[[button("↩️ انصراف", "home")]]))
 
+    def ask_card() -> tuple[str, InlineKeyboardMarkup]:
+        return ("💳 <b>کارت پرداخت (برای رسید کارتبهکارت)</b>\n\n"
+                "شماره کارت و (اختیاری) نام صاحب کارت را با <code>|</code> جدا کنید:\n"
+                "<code>6037-9977-1234-5678 | علی رضایی</code>\n\n"
+                "برای حذف و خاموش کردن مسیر پرداخت، فقط یک خط تیره <code>-</code> بفرستید.\n"
+                "برای انصراف /cancel.",
+                InlineKeyboardMarkup(inline_keyboard=[[button("↩️ انصراف", "home")]]))
+
+    # ------------------------------------------------------------------ plans & receipts (admin)
+    async def plans_view() -> tuple[str, InlineKeyboardMarkup]:
+        service = controller.current()
+        plans = await service.store.list_plans()
+        lines = ["📦 <b>پلنها</b>", ""]
+        rows: list[list[InlineKeyboardButton]] = []
+        if not plans:
+            lines.append("هنوز پلنی تعریف نشده است.")
+        for p in plans:
+            lines.append(
+                f"{'✅' if p.active else '🚫'} <b>{html.escape(p.name)}</b> — {p.price_toman:,} تومان — "
+                f"{quota_text(p.quota_mb)} — {'بدون انقضا' if p.duration_days == 0 else f'{p.duration_days} روز'}"
+                + (f"\n   📏 سقف هر فایل: {quota_text(p.max_file_mb)} · سقف هر کاربر: {quota_text(p.per_user_quota_mb)}"
+                   if p.max_file_mb or p.per_user_quota_mb else ""))
+            rows.append([
+                button(("🚫 غیرفعال کردن" if p.active else "✅ فعال کردن"), "plan_toggle", value=p.id),
+                button("📏 سقفها", "plan_limits", value=p.id),
+            ])
+        rows.append([button("➕ پلن جدید", "plan_new")])
+        rows.append([button("↩️ بازگشت", "home")])
+        return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+    async def receipts_view() -> tuple[str, InlineKeyboardMarkup]:
+        service = controller.current()
+        receipts = await service.store.list_pending_receipts()
+        if not receipts:
+            return "🧾 رسید در انتظار بررسی وجود ندارد.", InlineKeyboardMarkup(
+                inline_keyboard=[[button("↩️ بازگشت", "home")]])
+        lines = [f"🧾 <b>رسیدهای در انتظار</b> ({len(receipts)})", "",
+                 "برای دیدن عکس رسید و تأیید/رد، یکی را انتخاب کنید:"]
+        rows = [[button(f"#{r.id} — {r.amount_toman:,} تومان — {r.submitted_at[:10]}", "receipt", value=r.id)]
+                for r in receipts]
+        rows.append([button("↩️ بازگشت", "home")])
+        return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
     @router.message(Command("files_setup"))
     async def open_home(message: Message, state: FSMContext) -> None:
         await state.clear()
@@ -261,6 +332,102 @@ def create_setup_router(controller: Any) -> Router:
     @router.message(SetupStates.url)
     async def url_not_text(message: Message) -> None:
         await message.answer("لطفاً دامنه را بهصورت متن بفرستید یا /cancel.")
+
+    @router.message(SetupStates.card, Command("cancel"))
+    async def cancel_card(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        await show(message, *home_view())
+
+    @router.message(SetupStates.card, F.text)
+    async def receive_card(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        raw = (message.text or "").strip()
+        if raw == "-":
+            running, error = await controller.update(ZM_CARD_NUMBER="", ZM_CARD_HOLDER="")
+            await message.answer("✅ مسیر پرداخت کارتبهکارت خاموش شد."
+                                 + (f"\n⚠️ {html.escape(error)}" if error else ""))
+            await show(message, *home_view())
+            return
+        number_part, _, holder_part = raw.partition("|")
+        card_number = number_part.strip()
+        card_holder = holder_part.strip()
+        _running, error = await controller.update(ZM_CARD_NUMBER=card_number, ZM_CARD_HOLDER=card_holder)
+        await message.answer(("✅ کارت پرداخت ذخیره شد." if not error else f"⚠️ {html.escape(error)}"),
+                             parse_mode=ParseMode.HTML)
+        await show(message, *home_view())
+
+    @router.message(SetupStates.card)
+    async def card_not_text(message: Message) -> None:
+        await message.answer("لطفاً بهصورت متن بفرستید یا /cancel.")
+
+    @router.message(SetupStates.plan_new, Command("cancel"))
+    async def cancel_plan_new(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        await show(message, *(await plans_view()))
+
+    @router.message(SetupStates.plan_new, F.text)
+    async def receive_plan_new(message: Message, state: FSMContext) -> None:
+        parts = [p.strip() for p in (message.text or "").split("|")]
+        if len(parts) != 4:
+            await message.answer("❌ فرمت اشتباه است. دقیقاً ۴ مقدار با <code>|</code> جدا کنید یا /cancel.",
+                                 parse_mode=ParseMode.HTML)
+            return
+        name, price_raw, quota_raw, duration_raw = parts
+        if not (is_uint(price_raw) and is_uint(quota_raw) and is_uint(duration_raw)):
+            await message.answer("❌ قیمت، سهمیه و مدت باید عدد صحیح و نامنفی باشند. دوباره بفرستید یا /cancel.")
+            return
+        service = controller.current()
+        if service is None:
+            await state.clear()
+            await message.answer("❌ سرویس فایل خاموش شده است.")
+            return
+        try:
+            await service.store.create_plan(
+                name=name, quota_mb=int(quota_raw), price_toman=int(price_raw),
+                duration_days=int(duration_raw), actor=f"admin:{message.from_user.id if message.from_user else 0}")
+        except ValueError as exc:
+            await message.answer(f"❌ {html.escape(str(exc))}\nدوباره بفرستید یا /cancel.")
+            return
+        await state.clear()
+        await message.answer("✅ پلن ساخته شد.")
+        await show(message, *(await plans_view()))
+
+    @router.message(SetupStates.plan_new)
+    async def plan_new_not_text(message: Message) -> None:
+        await message.answer("لطفاً بهصورت متن بفرستید یا /cancel.")
+
+    @router.message(SetupStates.plan_limits, Command("cancel"))
+    async def cancel_plan_limits(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        await show(message, *(await plans_view()))
+
+    @router.message(SetupStates.plan_limits, F.text)
+    async def receive_plan_limits(message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        plan_id = int(data.get("plan_id", 0))
+        parts = [p.strip() for p in (message.text or "").split("|")]
+        if len(parts) != 2 or not all(is_uint(p) for p in parts):
+            await message.answer("❌ دو عدد صحیح و نامنفی با <code>|</code> جدا بفرستید یا /cancel.",
+                                 parse_mode=ParseMode.HTML)
+            return
+        service = controller.current()
+        if service is None:
+            await state.clear()
+            await message.answer("❌ سرویس فایل خاموش شده است.")
+            return
+        result = await service.store.set_plan_limits(
+            plan_id, max_file_mb=int(parts[0]), per_user_quota_mb=int(parts[1]),
+            actor=f"admin:{message.from_user.id if message.from_user else 0}")
+        await state.clear()
+        if result is None:
+            await message.answer("❌ این پلن دیگر پیدا نشد.")
+        else:
+            await message.answer("✅ سقفها ذخیره شد.")
+        await show(message, *(await plans_view()))
+
+    @router.message(SetupStates.plan_limits)
+    async def plan_limits_not_text(message: Message) -> None:
+        await message.answer("لطفاً بهصورت متن بفرستید یا /cancel.")
 
     @router.callback_query(SetupCB.filter())
     async def on_action(callback: CallbackQuery, callback_data: SetupCB, state: FSMContext) -> None:
@@ -336,6 +503,118 @@ def create_setup_router(controller: Any) -> Router:
             await show(callback, "🖥 لینک ورود یکبار مصرف (۱۰ دقیقه):\n"
                                  f"<code>{html.escape(url)}</code>\n\nاین لینک را برای کسی نفرستید.",
                        InlineKeyboardMarkup(inline_keyboard=rows))
+        elif action == "card":
+            await state.set_state(SetupStates.card)
+            await ack(callback)
+            await show(callback, *ask_card())
+        elif action == "plans":
+            if controller.current() is None:
+                await ack(callback, "اول سرویس فایل را روشن کنید.", alert=True)
+                return
+            await ack(callback)
+            await show(callback, *(await plans_view()))
+        elif action == "plan_new":
+            if controller.current() is None:
+                await ack(callback, "اول سرویس فایل را روشن کنید.", alert=True)
+                return
+            await state.set_state(SetupStates.plan_new)
+            await ack(callback)
+            await show(callback, PLAN_CREATE_HELP, InlineKeyboardMarkup(inline_keyboard=[
+                [button("↩️ انصراف", "plans")]]))
+        elif action == "plan_toggle":
+            service = controller.current()
+            if service is None:
+                await ack(callback, "سرویس خاموش است.", alert=True)
+                return
+            plan = await service.store.get_plan(callback_data.value)
+            if plan is None:
+                await ack(callback, "پلن پیدا نشد.", alert=True)
+                return
+            await service.store.set_plan_active(plan.id, not plan.active,
+                                                actor=f"admin:{callback.from_user.id}")
+            await ack(callback, "بهروز شد")
+            await show(callback, *(await plans_view()))
+        elif action == "plan_limits":
+            service = controller.current()
+            if service is None:
+                await ack(callback, "سرویس خاموش است.", alert=True)
+                return
+            plan = await service.store.get_plan(callback_data.value)
+            if plan is None:
+                await ack(callback, "پلن پیدا نشد.", alert=True)
+                return
+            await state.set_state(SetupStates.plan_limits)
+            await state.update_data(plan_id=plan.id)
+            await ack(callback)
+            await show(callback, PLAN_LIMITS_HELP, InlineKeyboardMarkup(inline_keyboard=[
+                [button("↩️ انصراف", "plans")]]))
+        elif action == "receipts":
+            if controller.current() is None:
+                await ack(callback, "اول سرویس فایل را روشن کنید.", alert=True)
+                return
+            await ack(callback)
+            await show(callback, *(await receipts_view()))
+        elif action == "receipt":
+            service = controller.current()
+            if service is None:
+                await ack(callback, "سرویس خاموش است.", alert=True)
+                return
+            receipt = await service.store.get_receipt(callback_data.value)
+            if receipt is None or receipt.status != "pending":
+                await ack(callback, "این رسید دیگر در انتظار نیست.", alert=True)
+                await show(callback, *(await receipts_view()))
+                return
+            plan = await service.store.get_plan(receipt.plan_id)
+            await ack(callback)
+            duplicates = await service.store.find_receipts_by_photo(receipt.photo_unique_id,
+                                                                     exclude_id=receipt.id)
+            dup_line = ""
+            if duplicates:
+                statuses = "، ".join(f"#{d.id} ({d.status})" for d in duplicates[:5])
+                dup_line = (f"\n\n⚠️ <b>همین عکس رسید قبلاً هم ارسال شده بود:</b> {statuses}\n"
+                           "قبل از تأیید بررسی شود -- این عکس ممکن است بیش از یک بار استفاده شود.")
+            caption = (f"🧾 رسید #{receipt.id}\n"
+                      f"👤 شناسه کاربر: <code>{receipt.requested_by}</code>\n"
+                      f"📦 پلن: {html.escape(plan.name) if plan else '؟'}\n"
+                      f"💰 مبلغ: {receipt.amount_toman:,} تومان\n"
+                      f"🗓 {receipt.submitted_at[:10]}" + dup_line)
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [button("✅ تأیید", "receipt_approve", value=receipt.id),
+                 button("❌ رد", "receipt_reject", value=receipt.id)]])
+            try:
+                await callback.bot.send_photo(chat_id=callback.message.chat.id, photo=receipt.photo_file_id,
+                                              caption=caption, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except TelegramBadRequest:
+                await show(callback, caption + "\n\n⚠️ نمایش عکس رسید ممکن نشد.", kb)
+        elif action in {"receipt_approve", "receipt_reject"}:
+            service = controller.current()
+            if service is None:
+                await ack(callback, "سرویس خاموش است.", alert=True)
+                return
+            approved = action == "receipt_approve"
+            receipt_before = await service.store.get_receipt(callback_data.value)
+            result = await service.store.review_receipt(
+                callback_data.value, approved=approved, reviewed_by=callback.from_user.id)
+            if result is None:
+                await ack(callback, "قبلاً بررسی شده یا پیدا نشد.", alert=True)
+                return
+            await ack(callback, "تأیید شد ✅" if approved else "رد شد ❌")
+            try:
+                if isinstance(callback.message, Message):
+                    await callback.message.edit_caption(
+                        caption=(callback.message.caption or "") + ("\n\n✅ تأیید شد" if approved else "\n\n❌ رد شد"),
+                        parse_mode=ParseMode.HTML)
+            except TelegramBadRequest:
+                pass
+            if receipt_before is not None:
+                try:
+                    await callback.bot.send_message(
+                        chat_id=receipt_before.requested_by,
+                        text=("✅ رسید پرداخت شما تأیید شد؛ پلن فعال شد." if approved
+                             else "❌ رسید پرداخت شما رد شد. برای پیگیری با مدیر در ارتباط باشید."))
+                except Exception:
+                    logger.info("Receipt review notification failed requested_by=%s",
+                               receipt_before.requested_by, exc_info=True)
         else:
             await ack(callback)
 
