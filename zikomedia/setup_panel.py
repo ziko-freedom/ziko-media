@@ -20,6 +20,7 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from zikomedia import i18n
 from zikomedia.numbers import is_uint, parse_uint
 
 logger = logging.getLogger("zikomedia.setup")
@@ -257,36 +258,51 @@ def create_setup_router(controller: Any) -> Router:
                 InlineKeyboardMarkup(inline_keyboard=[[button("↩️ انصراف", "home")]]))
 
     # ------------------------------------------------------------------ plans & receipts (admin)
+    def platform_lang() -> str:
+        """The platform admin's chosen language for the plan/receipt review screens -- the same
+        platform-wide switch as master.py's own pre-connect screens (this panel is reached only
+        by a platform admin, never by a bot owner, so it is not tied to any one tenant's
+        per-bot language)."""
+        return i18n.load_platform_language(controller.data_dir)
+
     async def plans_view() -> tuple[str, InlineKeyboardMarkup]:
+        lang = platform_lang()
         service = controller.current()
         plans = await service.store.list_plans()
-        lines = ["📦 <b>پلنها</b>", ""]
+        lines = [i18n.t("setup.plans.title", lang), ""]
         rows: list[list[InlineKeyboardButton]] = []
         if not plans:
-            lines.append("هنوز پلنی تعریف نشده است.")
+            lines.append(i18n.t("setup.plans.empty", lang))
         for p in plans:
+            duration = (i18n.t("setup.plans.duration_unlimited", lang) if p.duration_days == 0
+                        else f"{p.duration_days} {'days' if lang == 'en' else 'روز'}")
             lines.append(
-                f"{'✅' if p.active else '🚫'} <b>{html.escape(p.name)}</b> — {p.price_toman:,} تومان — "
-                f"{quota_text(p.quota_mb)} — {'بدون انقضا' if p.duration_days == 0 else f'{p.duration_days} روز'}"
-                + (f"\n   📏 سقف هر فایل: {quota_text(p.max_file_mb)} · سقف هر کاربر: {quota_text(p.per_user_quota_mb)}"
+                i18n.t("setup.plans.row", lang, active_icon="✅" if p.active else "🚫",
+                       name=html.escape(p.name), price=p.price_toman, quota=quota_text(p.quota_mb),
+                       duration=duration)
+                + (i18n.t("setup.plans.limits_suffix", lang, file_cap=quota_text(p.max_file_mb),
+                          user_cap=quota_text(p.per_user_quota_mb))
                    if p.max_file_mb or p.per_user_quota_mb else ""))
             rows.append([
-                button(("🚫 غیرفعال کردن" if p.active else "✅ فعال کردن"), "plan_toggle", value=p.id),
-                button("📏 سقفها", "plan_limits", value=p.id),
+                button((i18n.t("setup.plans.btn_deactivate", lang) if p.active
+                        else i18n.t("setup.plans.btn_activate", lang)), "plan_toggle", value=p.id),
+                button(i18n.t("setup.plans.btn_limits", lang), "plan_limits", value=p.id),
             ])
-        rows.append([button("➕ پلن جدید", "plan_new")])
+        rows.append([button(i18n.t("setup.plans.btn_new", lang), "plan_new")])
         rows.append([button("↩️ بازگشت", "home")])
         return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
     async def receipts_view() -> tuple[str, InlineKeyboardMarkup]:
+        lang = platform_lang()
         service = controller.current()
         receipts = await service.store.list_pending_receipts()
         if not receipts:
-            return "🧾 رسید در انتظار بررسی وجود ندارد.", InlineKeyboardMarkup(
+            return i18n.t("setup.receipts.empty", lang), InlineKeyboardMarkup(
                 inline_keyboard=[[button("↩️ بازگشت", "home")]])
-        lines = [f"🧾 <b>رسیدهای در انتظار</b> ({len(receipts)})", "",
-                 "برای دیدن عکس رسید و تأیید/رد، یکی را انتخاب کنید:"]
-        rows = [[button(f"#{r.id} — {r.amount_toman:,} تومان — {r.submitted_at[:10]}", "receipt", value=r.id)]
+        lines = [i18n.t("setup.receipts.title", lang, count=len(receipts)), "",
+                 i18n.t("setup.receipts.pick_hint", lang)]
+        rows = [[button(i18n.t("setup.receipts.row", lang, id=r.id, amount=r.amount_toman,
+                               date=r.submitted_at[:10]), "receipt", value=r.id)]
                 for r in receipts]
         rows.append([button("↩️ بازگشت", "home")])
         return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
@@ -389,7 +405,7 @@ def create_setup_router(controller: Any) -> Router:
             await message.answer(f"❌ {html.escape(str(exc))}\nدوباره بفرستید یا /cancel.")
             return
         await state.clear()
-        await message.answer("✅ پلن ساخته شد.")
+        await message.answer(i18n.t("setup.create_plan.saved", platform_lang()))
         await show(message, *(await plans_view()))
 
     @router.message(SetupStates.plan_new)
@@ -420,9 +436,9 @@ def create_setup_router(controller: Any) -> Router:
             actor=f"admin:{message.from_user.id if message.from_user else 0}")
         await state.clear()
         if result is None:
-            await message.answer("❌ این پلن دیگر پیدا نشد.")
+            await message.answer(i18n.t("setup.plan_limits.not_found", platform_lang()))
         else:
-            await message.answer("✅ سقفها ذخیره شد.")
+            await message.answer(i18n.t("setup.plan_limits.saved", platform_lang()))
         await show(message, *(await plans_view()))
 
     @router.message(SetupStates.plan_limits)
