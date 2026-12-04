@@ -3,6 +3,6 @@ aiosqlite==0.22.1
 cryptography>=46.0.7,<51
 # aiohttp is aiogram's HTTP layer and also serves ZIKO Media's public download pages directly:
 # pin it (and its own dependencies) explicitly instead of trusting aiogram's lower bound.
-aiohttp>=3.14.4,<4
+aiohttp>=3.14.5,<4
 yarl>=1.25.1,<2
 certifi>=2026.10.19
