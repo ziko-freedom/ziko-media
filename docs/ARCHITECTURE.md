@@ -65,3 +65,41 @@ the existing password form) records `tenant_id`/`file_id`/`link_id`/`reason`/`de
 the tenant's owner via the same `notify_tenant` hook -- filing a report never deletes or disables
 the file; a human reviews it in `setup_panel.py`'s pending-reports screen. Rate-limited per-link and
 per-client to deter abuse.
+
+
+## Encrypted backup export
+
+`sudo ziko-media`'s regular "Backup now" (`cli.py::backup_now`) stays plaintext on purpose: it is
+what the automatic pre-update backup and Rollback read unattended, and an encrypted local backup
+would make that self-healing path unusable (the server has no way to hold a private key an
+automated process could use, without also handing an attacker everything needed to decrypt it).
+
+"Export encrypted backup" is a separate menu item for the copy meant to leave this server. It
+makes a fresh plaintext backup exactly like "Backup now" (so Rollback is unaffected), then writes
+an additional `.tar.gz.enc` file next to it using `zikomedia/backup_crypto.py`: hybrid RSA-4096 +
+AES-256-GCM, built on the `cryptography` package already a dependency of this project (no new
+system package, unlike age/gpg). The public key (`backup-public-key.pem`, world-readable: it can
+only encrypt) lives in the backup directory; the matching private key is generated once, printed
+to the terminal exactly once, and never written to any file on this server -- the operator must
+save it elsewhere before the export proceeds.
+
+To decrypt an exported `.tar.gz.enc` file, run this on YOUR OWN computer (never on the server),
+with `cryptography` installed (`pip install cryptography`) and the private key you saved saved as
+`backup-private-key.pem`:
+
+```python
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+import struct
+
+blob = open("ziko-media-...tar.gz.enc", "rb").read()
+assert blob[:5] == b"ZMBK1"
+key_len, = struct.unpack(">H", blob[5:7])
+wrapped_key, nonce, ciphertext = blob[7:7+key_len], blob[7+key_len:7+key_len+12], blob[7+key_len+12:]
+private_key = serialization.load_pem_private_key(open("backup-private-key.pem", "rb").read(), password=None)
+aes_key = private_key.decrypt(wrapped_key, padding.OAEP(
+    mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+data = AESGCM(aes_key).decrypt(nonce, ciphertext, None)
+open("ziko-media-decrypted.tar.gz", "wb").write(data)
+```

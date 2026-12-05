@@ -26,6 +26,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from zikomedia import __version__
+from zikomedia.backup_crypto import encrypt_file, generate_keypair
 from zikomedia.numbers import is_uint, parse_uint
 from zikomedia.settings import DEFAULT_DATA_DIR, DEFAULT_ENV_FILE, parse_admin_ids, parse_env_file
 
@@ -33,6 +34,8 @@ SERVICE = "ziko-media"
 APP_USER = "ziko-media"
 APP_DIR = Path(os.environ.get("ZM_HOME", "/opt/ziko-media"))
 BACKUP_DIR = Path("/var/backups/ziko-media")
+# Public key only: can encrypt an export copy but never decrypt it (see backup_crypto.py).
+BACKUP_PUBLIC_KEY = BACKUP_DIR / "backup-public-key.pem"
 TTY = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 # Keys the CLI may write to the env file (the bot token is changed with its own action).
 ENV_KEYS = ("ZM_BIND", "ZM_TRUSTED_PROXIES", "ZM_LOG_LEVEL", "ZM_MAX_BOTS_PER_USER", "ZM_ADMIN_IDS")
@@ -895,6 +898,56 @@ def latest_pre_update_backup() -> Path | None:
     return candidates[-1] if candidates else None
 
 
+def ensure_backup_keypair(menu: "Menu") -> bytes | None:
+    """The public key used for "Export encrypted backup", generating one on first use.
+
+    The private key is shown on screen EXACTLY ONCE and never written to any file on this
+    server: if it isn't copied off this screen now, it is gone, and every future export is
+    encrypted to a key nobody can ever open. Returns None if the operator does not confirm
+    having saved it (so the caller can abort cleanly instead of leaving a half-done export).
+    """
+    if BACKUP_PUBLIC_KEY.is_file():
+        return BACKUP_PUBLIC_KEY.read_bytes()
+    warn("no backup encryption key exists yet; one will be generated now")
+    private_pem, public_pem = generate_keypair()
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = BACKUP_PUBLIC_KEY.with_name(f".{BACKUP_PUBLIC_KEY.name}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)  # not secret: encrypt-only
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(public_pem)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(tmp, BACKUP_PUBLIC_KEY)
+    print()
+    box("SAVE THIS PRIVATE KEY NOW -- shown once, never stored on this server", [
+        "Copy everything between the BEGIN/END lines below to a password manager or an",
+        "offline file on YOUR OWN computer, not on this server. Without it, nobody -- not",
+        "even you -- can ever decrypt an exported backup encrypted with this key.",
+    ])
+    print(private_pem.decode("ascii"))
+    if not menu.confirm("I have copied the private key above to a safe place OFF this server"):
+        fail("export cancelled; the public key was still saved, so you can export once you have "
+            "safely stored the private key (rerun this and confirm next time)")
+        return None
+    return public_pem
+
+
+def export_encrypted_backup(menu: "Menu", values: dict[str, str]) -> Path | None:
+    """Makes a fresh plaintext backup (same as "Backup now", still needed locally for Rollback)
+    and ALSO writes an encrypted copy of it meant to leave this server. The plaintext archive is
+    not touched or deleted by this -- deleting it is a separate, deliberate choice the operator
+    makes after confirming the encrypted copy is safely stored elsewhere."""
+    target = backup_now(values)
+    if target is None:
+        return None
+    public_pem = ensure_backup_keypair(menu)
+    if public_pem is None:
+        return None
+    encrypted = target.with_name(f"{target.name}.enc")
+    encrypt_file(target, encrypted, public_pem)
+    return encrypted
+
+
 def restore_backup(archive: Path, target_dir: Path) -> None:
     """Extracts a backup made by backup_now() into ``target_dir``.
 
@@ -987,6 +1040,7 @@ MAIN_ITEMS = (
     "Logs                   live service log",
     "Service                restart, stop, start",
     "Backup now             /var/backups/ziko-media",
+    "Export encrypted backup   safe copy to take off this server",
     "Restore from backup    stops the service, keeps a copy of the current data",
     "Update                 latest version, keeps settings and files",
     "Rollback               restore the pre-update backup made by Update",
@@ -1034,13 +1088,23 @@ def interactive() -> int:
                     "connected bot's token and forge valid download links")
             menu.pause()
         elif choice == 8:
-            restore_menu(menu, values)
+            page("Export encrypted backup")
+            note("this makes a fresh backup (like \"Backup now\") and ALSO an encrypted copy of "
+                "it, safe to copy off this server even over an untrusted channel")
+            encrypted = export_encrypted_backup(menu, values)
+            if encrypted:
+                done(f"{encrypted} ({human(encrypted.stat().st_size)})")
+                note("copy this .enc file off the server now; decrypt it later with your saved "
+                    "private key (see docs/ARCHITECTURE.md for the decrypt steps)")
+            menu.pause()
         elif choice == 9:
+            restore_menu(menu, values)
+        elif choice == 10:
             page("Update")
             if menu.confirm("Update now? Settings and files are kept"):
                 pre_update_backup(values)
                 return subprocess.call(["bash", str(APP_DIR / "install.sh"), "--update"])
-        elif choice == 10:
+        elif choice == 11:
             page("Rollback")
             archive = latest_pre_update_backup()
             if archive is None:
@@ -1048,7 +1112,7 @@ def interactive() -> int:
             elif menu.confirm(f"Restore {archive.name}? The service will be stopped and restarted"):
                 restore_and_restart(values, archive)
             menu.pause()
-        elif choice == 11:
+        elif choice == 12:
             page("Uninstall")
             purge = menu.confirm("Also delete ALL files and settings (cannot be undone)?")
             if menu.confirm("Uninstall ZIKO Media now?"):
