@@ -50,23 +50,12 @@ class SetupStates(StatesGroup):
     plan_limits = State()
 
 
-PLAN_CREATE_HELP = (
-    "➕ <b>پلن جدید</b>\n\n"
-    "یک پیام با این فرمت بفرستید (هر مقدار با <code>|</code> جدا شود):\n"
-    "<code>نام پلن | قیمت به تومان | سهمیه به MB | مدت به روز</code>\n\n"
-    "مثال:\n<code>پلن طلایی | 150000 | 20480 | 30</code>\n\n"
-    "سهمیه ۰ = نامحدود، مدت ۰ = بدون انقضا (پلن تا غیرفعال شدن توسط مدیر باقی میماند).\n"
-    "برای انصراف /cancel."
-)
+def plan_create_help(lang: str) -> str:
+    return i18n.t("setup.plan_create.help", lang)
 
-PLAN_LIMITS_HELP = (
-    "📏 <b>سقف اختیاری این پلن</b>\n\n"
-    "علاوه بر سهمیه کل، میتوانید سقف هر فایل و سقف هر کاربر (در رباتهای «همهی کاربران») را هم "
-    "برای این پلن تعیین کنید. این سقفها، در کنار تنظیمات خودِ ربات، به صورت سختگیرانهتر اعمال "
-    "میشوند (نه جایگزین آن).\n\n"
-    "دو عدد با <code>|</code> جدا بفرستید (MB؛ ۰ = این پلن سقفی اضافه نمیکند):\n"
-    "<code>سقف هر فایل | سقف هر کاربر</code>\n\nمثال: <code>500 | 0</code>\nبرای انصراف /cancel."
-)
+
+def plan_limits_help(lang: str) -> str:
+    return i18n.t("setup.plan_limits.help", lang)
 
 
 def normalize_url(text: str) -> tuple[str | None, str | None]:
@@ -88,16 +77,18 @@ def normalize_url(text: str) -> tuple[str | None, str | None]:
     return f"https://{host}{port}", None
 
 
-def quota_text(mb: int) -> str:
-    return "نامحدود" if mb == 0 else f"{mb:,} MB"
+def quota_text(mb: int, lang: str = i18n.DEFAULT_LANGUAGE) -> str:
+    return i18n.t("master.quota.unlimited", lang) if mb == 0 else f"{mb:,} MB"
 
 
-def size_label(mb: int) -> str:
-    return "فقط تلگرام (بدون لینک وب)" if mb == 0 else f"{mb} MB"
+def size_label(mb: int, lang: str = i18n.DEFAULT_LANGUAGE) -> str:
+    return ("Telegram only (no web link)" if lang == "en" else "فقط تلگرام (بدون لینک وب)") if mb == 0 else f"{mb} MB"
 
 
-def expiry_label(days: int) -> str:
-    return "بدون انقضا" if days == 0 else f"{days} روز"
+def expiry_label(days: int, lang: str = i18n.DEFAULT_LANGUAGE) -> str:
+    if days == 0:
+        return "No expiry" if lang == "en" else "بدون انقضا"
+    return f"{days} {'days' if lang == 'en' else 'روز'}"
 
 
 def button(text: str, action: str, *, key: str = "", value: int = 0, wiz: int = 0) -> InlineKeyboardButton:
@@ -145,81 +136,88 @@ def create_setup_router(controller: Any) -> Router:
         return parse_uint(raw, default)
 
     def home_view() -> tuple[str, InlineKeyboardMarkup]:
+        lang = platform_lang()
         running = controller.current() is not None
         enabled = current("ZM_ENABLED", "0") == "1"
         url = current("ZM_PUBLIC_URL")
         if running:
-            state = "🟢 فعال"
+            state = i18n.t("setup.home.state_on", lang)
         elif enabled and controller.last_error:
-            state = "🔴 خطا"
+            state = i18n.t("setup.home.state_error", lang)
         else:
-            state = "⚪️ خاموش"
+            state = i18n.t("setup.home.state_off", lang)
         lines = [
-            "📁 <b>ZIKO Media — فایل و لینک دانلود</b>", "",
-            f"وضعیت: {state}",
-            f"🌐 آدرس عمومی: {f'<code>{html.escape(url)}</code>' if url else '— تنظیم نشده'}",
-            f"📦 سقف لینک وب: {size_label(number('ZM_MAX_MB', 20))}"
-            + ("" if number("ZM_MAX_MB", 20) == 0 else " (بزرگ‌ترها در تلگرام)"),
-            f"⏳ انقضای پیشفرض: {expiry_label(number('ZM_DEFAULT_EXPIRY_DAYS', 30))}",
-            f"💾 سهمیه هر ربات: {quota_text(number('ZM_TENANT_QUOTA_MB', 2048))}",
-            f"💳 کارت پرداخت: {('<code>' + html.escape(current('ZM_CARD_NUMBER')) + '</code>') if current('ZM_CARD_NUMBER') else '— تنظیم نشده'}",
+            i18n.t("setup.home.title", lang), "",
+            i18n.t("setup.home.status_line", lang, state=state),
+            i18n.t("setup.home.url_line", lang,
+                   url=f"<code>{html.escape(url)}</code>" if url else i18n.t("setup.home.url_unset", lang)),
+            i18n.t("setup.home.size_line", lang, size=size_label(number("ZM_MAX_MB", 20), lang))
+            + ("" if number("ZM_MAX_MB", 20) == 0 else i18n.t("setup.home.size_bigger_suffix", lang)),
+            i18n.t("setup.home.expiry_line", lang, expiry=expiry_label(number("ZM_DEFAULT_EXPIRY_DAYS", 30), lang)),
+            i18n.t("setup.home.quota_line", lang, quota=quota_text(number("ZM_TENANT_QUOTA_MB", 2048), lang)),
+            i18n.t("setup.home.card_line", lang,
+                   card=("<code>" + html.escape(current("ZM_CARD_NUMBER")) + "</code>") if current("ZM_CARD_NUMBER")
+                   else i18n.t("setup.home.card_unset", lang)),
         ]
         if controller.last_error:
             lines += ["", f"⚠️ {html.escape(controller.last_error)}"]
         if not url:
-            lines += ["", "برای شروع «🚀 راهاندازی مرحلهای» را بزنید."]
-        rows = [[button("🚀 راهاندازی مرحلهای", "wizard")]]
+            lines += ["", i18n.t("setup.home.start_wizard_hint", lang)]
+        rows = [[button(i18n.t("setup.btn_wizard", lang), "wizard")]]
         if url:
-            rows.append([button("🔴 خاموش کردن" if enabled else "🟢 روشن کردن", "toggle")])
+            rows.append([button(i18n.t("setup.btn_disable", lang) if enabled
+                                else i18n.t("setup.btn_enable", lang), "toggle")])
         rows += [
-            [button("🌐 آدرس عمومی", "url"), button("📦 سقف لینک وب", "pick", key="size")],
-            [button("⏳ انقضا", "pick", key="expiry"), button("💾 سهمیه", "pick", key="quota")],
-            [button("💳 کارت پرداخت", "card")],
+            [button(i18n.t("setup.btn_url", lang), "url"), button(i18n.t("setup.btn_size", lang), "pick", key="size")],
+            [button(i18n.t("setup.btn_expiry", lang), "pick", key="expiry"),
+             button(i18n.t("setup.btn_quota", lang), "pick", key="quota")],
+            [button(i18n.t("setup.btn_card", lang), "card")],
         ]
         if url:
-            rows.append([button("🩺 بررسی اتصال", "check")])
+            rows.append([button(i18n.t("setup.btn_check", lang), "check")])
         if running:
-            rows.append([button("🖥 ورود به پنل وب", "panel")])
+            rows.append([button(i18n.t("setup.btn_web_panel", lang), "panel")])
         if running:
-            rows.append([button("📦 پلنها", "plans"), button("🧾 رسیدهای در انتظار", "receipts")])
+            rows.append([button(i18n.t("setup.btn_plans", lang), "plans"),
+                        button(i18n.t("setup.btn_receipts", lang), "receipts")])
         return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
     def picker(key: str, wiz: int) -> tuple[str, InlineKeyboardMarkup]:
-        step = {"size": "۲", "expiry": "۳", "quota": "۴"}[key]
-        prefix = f"مرحله {step} از ۵\n\n" if wiz else ""
+        lang = platform_lang()
+        step = {"size": "2", "expiry": "3", "quota": "4"}[key]
+        prefix = i18n.t("setup.wizard_step", lang, step=step) if wiz else ""
         if key == "size":
-            text = (prefix + "📦 <b>سقف لینک وب</b>\n\nفایل‌های تا این حجم روی سرور ذخیره می‌شوند و لینک دانلود وب "
-                    "هم می‌گیرند. فایل‌های بزرگ‌تر بدون محدودیت حجم، داخل تلگرام تحویل داده می‌شوند.\n\n"
-                    "گزینه‌ی «فقط تلگرام» یعنی هیچ فایلی روی سرور ذخیره نمی‌شود و لینک وب هم ساخته نمی‌شود؛ "
-                    "همه چیز مستقیم در تلگرام ارسال می‌شود.")
-            choices = [(size_label(v), v) for v in size_choices()]
+            text = prefix + i18n.t("setup.picker.size.title", lang)
+            choices = [(size_label(v, lang), v) for v in size_choices()]
         elif key == "expiry":
-            text = prefix + "⏳ <b>انقضای پیشفرض فایلهای جدید</b>\n\nبعد از این مدت فایل و لینکهایش خودکار پاک میشوند."
-            choices = [(expiry_label(v), v) for v in EXPIRY_CHOICES]
+            text = prefix + i18n.t("setup.picker.expiry.title", lang)
+            choices = [(expiry_label(v, lang), v) for v in EXPIRY_CHOICES]
         else:
-            text = prefix + "💾 <b>سهمیهی فضای هر ربات</b>\n\nهر ربات زیرمجموعه فضای جداگانه دارد."
-            choices = [("نامحدود" if v == 0 else f"{v // 1024} GB" if v >= 1024 else f"{v} MB", v) for v in QUOTA_CHOICES]
+            text = prefix + i18n.t("setup.picker.quota.title", lang)
+            unlimited = i18n.t("master.quota.unlimited", lang)
+            choices = [(unlimited if v == 0 else f"{v // 1024} GB" if v >= 1024 else f"{v} MB", v)
+                       for v in QUOTA_CHOICES]
         current_value = number(KEYS[key], -1)
         buttons = [button(("✅ " if v == current_value else "") + label, "set", key=key, value=v, wiz=wiz)
                    for label, v in choices]
         rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
-        rows.append([button("↩️ بازگشت", "home")])
+        rows.append([button(i18n.t("setup.btn_back", lang), "home")])
         return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
     def review() -> tuple[str, InlineKeyboardMarkup]:
+        lang = platform_lang()
         config, error = controller.preview()
-        lines = ["مرحله ۵ از ۵\n", "✅ <b>مرور و فعالسازی</b>", "",
+        lines = [i18n.t("setup.wizard_step", lang, step="5").rstrip("\n"), i18n.t("setup.review.title", lang), "",
                  f"🌐 {html.escape(current('ZM_PUBLIC_URL'))}",
-                 f"📦 {size_label(number('ZM_MAX_MB', 20))} · "
-                 f"⏳ {expiry_label(number('ZM_DEFAULT_EXPIRY_DAYS', 30))} · "
-                 f"💾 {quota_text(number('ZM_TENANT_QUOTA_MB', 2048))}"]
+                 f"📦 {size_label(number('ZM_MAX_MB', 20), lang)} · "
+                 f"⏳ {expiry_label(number('ZM_DEFAULT_EXPIRY_DAYS', 30), lang)} · "
+                 f"💾 {quota_text(number('ZM_TENANT_QUOTA_MB', 2048), lang)}"]
         if error:
             lines += ["", f"⚠️ {html.escape(error)}"]
         elif config is not None:
-            lines += ["", f"سرور داخلی روی <code>{config.bind_host}:{config.bind_port}</code> اجرا میشود؛ "
-                          "آدرس عمومی باید با پروکسی HTTPS به آن برسد."]
+            lines += ["", i18n.t("setup.review.server_line", lang, host=config.bind_host, port=config.bind_port)]
         return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=[
-            [button("🚀 فعالسازی", "apply")], [button("↩️ بازگشت", "home")]])
+            [button(i18n.t("setup.btn_apply", lang), "apply")], [button(i18n.t("setup.btn_back", lang), "home")]])
 
     async def show(target: Message | CallbackQuery, text: str, markup: InlineKeyboardMarkup) -> None:
         if isinstance(target, CallbackQuery):
@@ -243,21 +241,17 @@ def create_setup_router(controller: Any) -> Router:
             pass
 
     def ask_url(wiz: int) -> tuple[str, InlineKeyboardMarkup]:
-        prefix = "مرحله ۱ از ۵\n\n" if wiz else ""
-        return (prefix + "🌐 <b>آدرس عمومی لینکهای دانلود</b>\n\n"
-                "دامنهای را بفرستید که به این سرور اشاره میکند، مثلاً:\n<code>files.example.com</code>\n\n"
-                "لینکها به شکل <code>https://دامنه/d/…</code> ساخته میشوند. برای انصراف /cancel.",
-                InlineKeyboardMarkup(inline_keyboard=[[button("↩️ انصراف", "home")]]))
+        lang = platform_lang()
+        prefix = i18n.t("setup.wizard_step", lang, step="1") if wiz else ""
+        return (prefix + i18n.t("setup.ask_url.title", lang),
+                InlineKeyboardMarkup(inline_keyboard=[[button(i18n.t("setup.btn_cancel", lang), "home")]]))
 
     def ask_card() -> tuple[str, InlineKeyboardMarkup]:
-        return ("💳 <b>کارت پرداخت (برای رسید کارتبهکارت)</b>\n\n"
-                "شماره کارت و (اختیاری) نام صاحب کارت را با <code>|</code> جدا کنید:\n"
-                "<code>6037-9977-1234-5678 | علی رضایی</code>\n\n"
-                "برای حذف و خاموش کردن مسیر پرداخت، فقط یک خط تیره <code>-</code> بفرستید.\n"
-                "برای انصراف /cancel.",
-                InlineKeyboardMarkup(inline_keyboard=[[button("↩️ انصراف", "home")]]))
+        lang = platform_lang()
+        return (i18n.t("setup.ask_card.title", lang),
+                InlineKeyboardMarkup(inline_keyboard=[[button(i18n.t("setup.btn_cancel", lang), "home")]]))
 
-    # ------------------------------------------------------------------ plans & receipts (admin)
+        # ------------------------------------------------------------------ plans & receipts (admin)
     def platform_lang() -> str:
         """The platform admin's chosen language for the plan/receipt review screens -- the same
         platform-wide switch as master.py's own pre-connect screens (this panel is reached only
@@ -278,10 +272,10 @@ def create_setup_router(controller: Any) -> Router:
                         else f"{p.duration_days} {'days' if lang == 'en' else 'روز'}")
             lines.append(
                 i18n.t("setup.plans.row", lang, active_icon="✅" if p.active else "🚫",
-                       name=html.escape(p.name), price=p.price_toman, quota=quota_text(p.quota_mb),
+                       name=html.escape(p.name), price=p.price_toman, quota=quota_text(p.quota_mb, lang),
                        duration=duration)
-                + (i18n.t("setup.plans.limits_suffix", lang, file_cap=quota_text(p.max_file_mb),
-                          user_cap=quota_text(p.per_user_quota_mb))
+                + (i18n.t("setup.plans.limits_suffix", lang, file_cap=quota_text(p.max_file_mb, lang),
+                          user_cap=quota_text(p.per_user_quota_mb, lang))
                    if p.max_file_mb or p.per_user_quota_mb else ""))
             rows.append([
                 button((i18n.t("setup.plans.btn_deactivate", lang) if p.active
@@ -325,9 +319,10 @@ def create_setup_router(controller: Any) -> Router:
 
     @router.message(SetupStates.url, F.text)
     async def receive_url(message: Message, state: FSMContext) -> None:
+        lang = platform_lang()
         url, reason = normalize_url(message.text or "")
         if url is None:
-            await message.answer(f"❌ {reason}\nدوباره بفرستید یا /cancel.", parse_mode=ParseMode.HTML)
+            await message.answer(i18n.t("setup.msg.invalid_url", lang, reason=reason), parse_mode=ParseMode.HTML)
             return
         wiz = int((await state.get_data()).get("wiz", 0))
         await state.clear()
@@ -337,17 +332,18 @@ def create_setup_router(controller: Any) -> Router:
             stored = runtime_config.load(controller.data_dir)
             stored["ZM_PUBLIC_URL"] = url
             runtime_config.save(controller.data_dir, stored)
-            await message.answer(f"✅ آدرس ثبت شد: <code>{html.escape(url)}</code>", parse_mode=ParseMode.HTML)
+            await message.answer(i18n.t("setup.msg.url_saved_wizard", lang, url=f"<code>{html.escape(url)}</code>"),
+                                 parse_mode=ParseMode.HTML)
             await show(message, *picker("size", 1))
             return
         running, error = await controller.update(ZM_PUBLIC_URL=url)
-        await message.answer(f"✅ آدرس ذخیره شد: <code>{html.escape(url)}</code>"
+        await message.answer(i18n.t("setup.msg.url_saved", lang, url=f"<code>{html.escape(url)}</code>")
                              + (f"\n⚠️ {html.escape(error)}" if error else ""), parse_mode=ParseMode.HTML)
         await show(message, *home_view())
 
     @router.message(SetupStates.url)
     async def url_not_text(message: Message) -> None:
-        await message.answer("لطفاً دامنه را بهصورت متن بفرستید یا /cancel.")
+        await message.answer(i18n.t("setup.msg.url_not_text", platform_lang()))
 
     @router.message(SetupStates.card, Command("cancel"))
     async def cancel_card(message: Message, state: FSMContext) -> None:
@@ -356,11 +352,12 @@ def create_setup_router(controller: Any) -> Router:
 
     @router.message(SetupStates.card, F.text)
     async def receive_card(message: Message, state: FSMContext) -> None:
+        lang = platform_lang()
         await state.clear()
         raw = (message.text or "").strip()
         if raw == "-":
             running, error = await controller.update(ZM_CARD_NUMBER="", ZM_CARD_HOLDER="")
-            await message.answer("✅ مسیر پرداخت کارتبهکارت خاموش شد."
+            await message.answer(i18n.t("setup.msg.card_cleared", lang)
                                  + (f"\n⚠️ {html.escape(error)}" if error else ""))
             await show(message, *home_view())
             return
@@ -368,13 +365,13 @@ def create_setup_router(controller: Any) -> Router:
         card_number = number_part.strip()
         card_holder = holder_part.strip()
         _running, error = await controller.update(ZM_CARD_NUMBER=card_number, ZM_CARD_HOLDER=card_holder)
-        await message.answer(("✅ کارت پرداخت ذخیره شد." if not error else f"⚠️ {html.escape(error)}"),
+        await message.answer((i18n.t("setup.msg.card_saved", lang) if not error else f"⚠️ {html.escape(error)}"),
                              parse_mode=ParseMode.HTML)
         await show(message, *home_view())
 
     @router.message(SetupStates.card)
     async def card_not_text(message: Message) -> None:
-        await message.answer("لطفاً بهصورت متن بفرستید یا /cancel.")
+        await message.answer(i18n.t("setup.msg.not_text", platform_lang()))
 
     @router.message(SetupStates.plan_new, Command("cancel"))
     async def cancel_plan_new(message: Message, state: FSMContext) -> None:
@@ -383,19 +380,19 @@ def create_setup_router(controller: Any) -> Router:
 
     @router.message(SetupStates.plan_new, F.text)
     async def receive_plan_new(message: Message, state: FSMContext) -> None:
+        lang = platform_lang()
         parts = [p.strip() for p in (message.text or "").split("|")]
         if len(parts) != 4:
-            await message.answer("❌ فرمت اشتباه است. دقیقاً ۴ مقدار با <code>|</code> جدا کنید یا /cancel.",
-                                 parse_mode=ParseMode.HTML)
+            await message.answer(i18n.t("setup.plan_new.format_error", lang), parse_mode=ParseMode.HTML)
             return
         name, price_raw, quota_raw, duration_raw = parts
         if not (is_uint(price_raw) and is_uint(quota_raw) and is_uint(duration_raw)):
-            await message.answer("❌ قیمت، سهمیه و مدت باید عدد صحیح و نامنفی باشند. دوباره بفرستید یا /cancel.")
+            await message.answer(i18n.t("setup.plan_new.value_error", lang))
             return
         service = controller.current()
         if service is None:
             await state.clear()
-            await message.answer("❌ سرویس فایل خاموش شده است.")
+            await message.answer(i18n.t("setup.msg.service_off_short", lang))
             return
         try:
             await service.store.create_plan(
@@ -405,12 +402,12 @@ def create_setup_router(controller: Any) -> Router:
             await message.answer(f"❌ {html.escape(str(exc))}\nدوباره بفرستید یا /cancel.")
             return
         await state.clear()
-        await message.answer(i18n.t("setup.create_plan.saved", platform_lang()))
+        await message.answer(i18n.t("setup.create_plan.saved", lang))
         await show(message, *(await plans_view()))
 
     @router.message(SetupStates.plan_new)
     async def plan_new_not_text(message: Message) -> None:
-        await message.answer("لطفاً بهصورت متن بفرستید یا /cancel.")
+        await message.answer(i18n.t("setup.msg.not_text", platform_lang()))
 
     @router.message(SetupStates.plan_limits, Command("cancel"))
     async def cancel_plan_limits(message: Message, state: FSMContext) -> None:
@@ -419,34 +416,35 @@ def create_setup_router(controller: Any) -> Router:
 
     @router.message(SetupStates.plan_limits, F.text)
     async def receive_plan_limits(message: Message, state: FSMContext) -> None:
+        lang = platform_lang()
         data = await state.get_data()
         plan_id = int(data.get("plan_id", 0))
         parts = [p.strip() for p in (message.text or "").split("|")]
         if len(parts) != 2 or not all(is_uint(p) for p in parts):
-            await message.answer("❌ دو عدد صحیح و نامنفی با <code>|</code> جدا بفرستید یا /cancel.",
-                                 parse_mode=ParseMode.HTML)
+            await message.answer(i18n.t("setup.plan_limits.format_error", lang), parse_mode=ParseMode.HTML)
             return
         service = controller.current()
         if service is None:
             await state.clear()
-            await message.answer("❌ سرویس فایل خاموش شده است.")
+            await message.answer(i18n.t("setup.msg.service_off_short", lang))
             return
         result = await service.store.set_plan_limits(
             plan_id, max_file_mb=int(parts[0]), per_user_quota_mb=int(parts[1]),
             actor=f"admin:{message.from_user.id if message.from_user else 0}")
         await state.clear()
         if result is None:
-            await message.answer(i18n.t("setup.plan_limits.not_found", platform_lang()))
+            await message.answer(i18n.t("setup.plan_limits.not_found", lang))
         else:
-            await message.answer(i18n.t("setup.plan_limits.saved", platform_lang()))
+            await message.answer(i18n.t("setup.plan_limits.saved", lang))
         await show(message, *(await plans_view()))
 
     @router.message(SetupStates.plan_limits)
     async def plan_limits_not_text(message: Message) -> None:
-        await message.answer("لطفاً بهصورت متن بفرستید یا /cancel.")
+        await message.answer(i18n.t("setup.msg.not_text", platform_lang()))
 
     @router.callback_query(SetupCB.filter())
     async def on_action(callback: CallbackQuery, callback_data: SetupCB, state: FSMContext) -> None:
+        lang = platform_lang()
         action = callback_data.action
         if action == "home":
             await state.clear()
@@ -465,59 +463,63 @@ def create_setup_router(controller: Any) -> Router:
             key, value = callback_data.key, callback_data.value
             allowed = {"size": size_choices(), "expiry": EXPIRY_CHOICES, "quota": QUOTA_CHOICES}[key]
             if value not in allowed:
-                await ack(callback, "مقدار نامعتبر", alert=True)
+                await ack(callback, i18n.t("setup.msg.invalid_value", lang), alert=True)
                 return
             if callback_data.wiz:
                 from zikomedia import runtime_config
                 stored = runtime_config.load(controller.data_dir)
                 stored[KEYS[key]] = str(value)
                 runtime_config.save(controller.data_dir, stored)
-                await ack(callback, "ثبت شد")
+                await ack(callback, i18n.t("setup.msg.value_stored", lang))
                 nxt = WIZARD_NEXT[key]
                 await show(callback, *(review() if nxt == "review" else picker(nxt, 1)))
                 return
             _running, error = await controller.update(**{KEYS[key]: str(value)})
-            await ack(callback, "ذخیره و اعمال شد" if not error else "ذخیره شد؛ خطا را ببینید", alert=bool(error))
+            await ack(callback, i18n.t("setup.msg.value_saved_applied", lang) if not error
+                      else i18n.t("setup.msg.value_saved_error", lang), alert=bool(error))
             await show(callback, *home_view())
         elif action == "apply":
-            await ack(callback, "در حال فعالسازی…")
+            await ack(callback, i18n.t("setup.msg.applying", lang))
             running, error = await controller.update(ZM_ENABLED="1")
             if not running:
-                await show(callback, f"❌ فعال نشد.\n\n⚠️ {html.escape(error or 'خطای نامشخص')}",
-                           InlineKeyboardMarkup(inline_keyboard=[[button("↩️ بازگشت", "home")]]))
+                await show(callback, i18n.t("setup.msg.not_applied", lang,
+                                            error=html.escape(error or i18n.t("setup.msg.unknown_error", lang))),
+                           InlineKeyboardMarkup(inline_keyboard=[[button(i18n.t("setup.btn_back", lang), "home")]]))
                 return
             ok, detail = await probe(current("ZM_PUBLIC_URL"))
-            text = ("🎉 <b>ZIKO Media فعال شد.</b>\n\n"
+            text = (i18n.t("setup.msg.applied_title", lang) + "\n\n"
                     f"{'✅' if ok else '⚠️'} {html.escape(detail)}\n\n"
-                    "حالا یک فایل برای همین ربات بفرستید تا لینک دانلود بگیرید.")
+                    + i18n.t("setup.msg.applied_followup", lang))
             if not ok:
-                text += ("\n\nتا وقتی آدرس عمومی وصل نشود، لینکها ساخته میشوند اما از بیرون باز نمیشوند. "
-                         "بعد از تنظیم پروکسی، «🩺 بررسی اتصال» را بزنید.")
-            await show(callback, text, InlineKeyboardMarkup(inline_keyboard=[[button("↩️ صفحهی فایلها", "home")]]))
+                text += i18n.t("setup.msg.applied_domain_pending", lang)
+            await show(callback, text, InlineKeyboardMarkup(inline_keyboard=[
+                [button(i18n.t("setup.btn_back_to_files", lang), "home")]]))
         elif action == "toggle":
             enable = current("ZM_ENABLED", "0") != "1"
             running, error = await controller.update(ZM_ENABLED="1" if enable else "0")
-            await ack(callback, ("روشن شد" if running else "روشن نشد؛ خطا را ببینید") if enable else "خاموش شد",
+            await ack(callback, (i18n.t("setup.msg.toggled_on", lang) if running
+                                 else i18n.t("setup.msg.toggled_on_failed", lang)) if enable
+                      else i18n.t("setup.msg.toggled_off", lang),
                       alert=enable and not running)
             await show(callback, *home_view())
         elif action == "check":
-            await ack(callback, "در حال بررسی…")
-            local = "✅ سرور داخلی اجرا میشود." if controller.current() else "⚪️ سرویس خاموش است."
+            await ack(callback, i18n.t("setup.msg.checking", lang))
+            local = i18n.t("setup.check.local_on", lang) if controller.current() else i18n.t("setup.check.local_off", lang)
             ok, detail = await probe(current("ZM_PUBLIC_URL"))
-            text = f"🩺 <b>بررسی اتصال</b>\n\n{local}\n{'✅' if ok else '❌'} {html.escape(detail)}"
+            text = f"{i18n.t('setup.check.title', lang)}\n\n{local}\n{'✅' if ok else '❌'} {html.escape(detail)}"
             await show(callback, text, InlineKeyboardMarkup(inline_keyboard=[
-                [button("🔁 دوباره", "check")], [button("↩️ بازگشت", "home")]]))
+                [button(i18n.t("setup.btn_retry", lang), "check")], [button(i18n.t("setup.btn_back", lang), "home")]]))
         elif action == "panel":
             service = controller.current()
             if service is None:
-                await ack(callback, "سرویس خاموش است.", alert=True)
+                await ack(callback, i18n.t("setup.msg.service_off_short", lang), alert=True)
                 return
             await ack(callback)
             url = await service.issue_login_url(user_id=callback.from_user.id, tenant_id=0)
-            rows = [[InlineKeyboardButton(text="🖥 باز کردن پنل", url=url)]] if service.config.telegram_url_buttons else []
-            rows.append([button("↩️ بازگشت", "home")])
-            await show(callback, "🖥 لینک ورود یکبار مصرف (۱۰ دقیقه):\n"
-                                 f"<code>{html.escape(url)}</code>\n\nاین لینک را برای کسی نفرستید.",
+            rows = ([[InlineKeyboardButton(text=i18n.t("setup.btn_web_panel", lang), url=url)]]
+                    if service.config.telegram_url_buttons else [])
+            rows.append([button(i18n.t("setup.btn_back", lang), "home")])
+            await show(callback, i18n.t("setup.panel_link.title", lang, url=f"<code>{html.escape(url)}</code>"),
                        InlineKeyboardMarkup(inline_keyboard=rows))
         elif action == "card":
             await state.set_state(SetupStates.card)
@@ -525,48 +527,48 @@ def create_setup_router(controller: Any) -> Router:
             await show(callback, *ask_card())
         elif action == "plans":
             if controller.current() is None:
-                await ack(callback, "اول سرویس فایل را روشن کنید.", alert=True)
+                await ack(callback, i18n.t("setup.msg.service_off_alert", lang), alert=True)
                 return
             await ack(callback)
             await show(callback, *(await plans_view()))
         elif action == "plan_new":
             if controller.current() is None:
-                await ack(callback, "اول سرویس فایل را روشن کنید.", alert=True)
+                await ack(callback, i18n.t("setup.msg.service_off_alert", lang), alert=True)
                 return
             await state.set_state(SetupStates.plan_new)
             await ack(callback)
-            await show(callback, PLAN_CREATE_HELP, InlineKeyboardMarkup(inline_keyboard=[
-                [button("↩️ انصراف", "plans")]]))
+            await show(callback, plan_create_help(lang), InlineKeyboardMarkup(inline_keyboard=[
+                [button(i18n.t("setup.btn_cancel", lang), "plans")]]))
         elif action == "plan_toggle":
             service = controller.current()
             if service is None:
-                await ack(callback, "سرویس خاموش است.", alert=True)
+                await ack(callback, i18n.t("setup.msg.service_off_short", lang), alert=True)
                 return
             plan = await service.store.get_plan(callback_data.value)
             if plan is None:
-                await ack(callback, "پلن پیدا نشد.", alert=True)
+                await ack(callback, i18n.t("setup.msg.plan_not_found", lang), alert=True)
                 return
             await service.store.set_plan_active(plan.id, not plan.active,
                                                 actor=f"admin:{callback.from_user.id}")
-            await ack(callback, "بهروز شد")
+            await ack(callback, i18n.t("setup.msg.plan_toggled", lang))
             await show(callback, *(await plans_view()))
         elif action == "plan_limits":
             service = controller.current()
             if service is None:
-                await ack(callback, "سرویس خاموش است.", alert=True)
+                await ack(callback, i18n.t("setup.msg.service_off_short", lang), alert=True)
                 return
             plan = await service.store.get_plan(callback_data.value)
             if plan is None:
-                await ack(callback, "پلن پیدا نشد.", alert=True)
+                await ack(callback, i18n.t("setup.msg.plan_not_found", lang), alert=True)
                 return
             await state.set_state(SetupStates.plan_limits)
             await state.update_data(plan_id=plan.id)
             await ack(callback)
-            await show(callback, PLAN_LIMITS_HELP, InlineKeyboardMarkup(inline_keyboard=[
-                [button("↩️ انصراف", "plans")]]))
+            await show(callback, plan_limits_help(lang), InlineKeyboardMarkup(inline_keyboard=[
+                [button(i18n.t("setup.btn_cancel", lang), "plans")]]))
         elif action == "receipts":
             if controller.current() is None:
-                await ack(callback, "اول سرویس فایل را روشن کنید.", alert=True)
+                await ack(callback, i18n.t("setup.msg.service_off_alert", lang), alert=True)
                 return
             await ack(callback)
             await show(callback, *(await receipts_view()))

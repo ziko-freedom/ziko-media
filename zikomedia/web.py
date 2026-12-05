@@ -307,6 +307,7 @@ class FilesWeb:
                                        f"<table>{table}</table><p></p>{action}{alt}</div>{report_link}")
 
     async def password(self, request: web.Request) -> web.StreamResponse:
+        self.check_origin(request)
         token = request.match_info["token"]
         if not TOKEN_RE.fullmatch(token):
             return self.state_page("not_found")
@@ -376,6 +377,7 @@ class FilesWeb:
         return self.public_page("گزارش این فایل", body)
 
     async def report(self, request: web.Request) -> web.StreamResponse:
+        self.check_origin(request)
         token = request.match_info["token"]
         if not TOKEN_RE.fullmatch(token):
             return self.state_page("not_found")
@@ -609,14 +611,22 @@ class FilesWeb:
                                 "<p>در ربات تلگرام دستور <code>/panel</code> را بفرستید و لینک ورود "
                                 "یک‌بار مصرف را باز کنید.</p></div>", status=401)
 
-    async def form(self, request: web.Request, session: Session) -> Any:
-        """POST body after CSRF and same-origin checks."""
+    def check_origin(self, request: web.Request) -> None:
+        """Rejects a cross-origin POST before it touches any state. Shared by every POST handler,
+        including the public, session-less ones (/d/<token>, /d/<token>/report): those have no
+        session and therefore no CSRF token to check, but a forged cross-site POST is exactly as
+        possible against them as against a panel form, so the Origin check applies unconditionally
+        rather than only when a session happens to exist."""
         origin = request.headers.get("Origin")
         if origin and origin != "null":
             expected = urlsplit(self.svc.config.public_url)
             got = urlsplit(origin)
             if (got.scheme, got.netloc) != (expected.scheme, expected.netloc):
                 raise web.HTTPForbidden(text="cross-origin request refused")
+
+    async def form(self, request: web.Request, session: Session) -> Any:
+        """POST body after CSRF and same-origin checks."""
+        self.check_origin(request)
         data = await request.post()
         if not hmac.compare_digest(str(data.get("csrf", "")), session.csrf):
             raise web.HTTPForbidden(text="invalid CSRF token")
