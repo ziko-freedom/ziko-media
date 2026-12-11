@@ -130,7 +130,7 @@ async def test_upload_shows_no_web_link_when_platform_is_telegram_only(tmp_path:
     svc, dp, bot, _seen, session = await harness(tmp_path)
     svc.store.set_platform_defaults(max_file_mb=0)  # ZM_MAX_MB=0: Telegram-only for every bot
     await dp.feed_update(bot, update(OWNER, document=True))
-    sent = [payload.get("text", "") for name, payload in session.calls if name == "SendMessage"]
+    sent = [payload.get("text", "") for name, payload in session.calls if name in ("SendMessage", "EditMessageText")]
     assert any("فایل ذخیره شد" in text for text in sent)  # the upload itself still succeeded
     assert not any("دانلود مستقیم" in text or "/d/" in text for text in sent)
     await svc.store.close()

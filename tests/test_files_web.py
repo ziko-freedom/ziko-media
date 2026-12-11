@@ -379,7 +379,7 @@ async def test_login_link_carries_the_token_in_a_fragment_not_a_query_string(tmp
     token = url.split("t=", 1)[1]
     page = await (await client.get("/panel/login")).text()  # no query string at all, as a real link would be hit
     assert token not in page  # the server never saw it, so it cannot leak it back out either
-    assert "location.hash" in page
+    assert "/static/app.js" in page and "<script>" not in page
     await client.close()
     await svc.store.close()
 

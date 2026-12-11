@@ -54,7 +54,7 @@ class FilesService:
         self.hooks = PlatformHooks()
         self.usernames: dict[int, str] = {}  # tenant_id -> bot username (for t.me delivery links)
         self._last_optimize: Any = None
-        self._last_disk_alert: float = 0.0
+        self._last_disk_alert: float | None = None  # None: never alerted
         self._runner: Any = None
         self._cleanup_task: asyncio.Task[None] | None = None
 
@@ -185,7 +185,7 @@ class FilesService:
         free_mb = free // (1024 * 1024)
         now = time.monotonic()
         if free_mb < self.DISK_ALERT_MB:
-            if now - self._last_disk_alert >= self.DISK_ALERT_COOLDOWN_SECONDS:
+            if self._last_disk_alert is None or now - self._last_disk_alert >= self.DISK_ALERT_COOLDOWN_SECONDS:
                 self._last_disk_alert = now
                 try:
                     await hook(f"⚠️ فضای آزاد دیسک سرویس کم است "
@@ -193,7 +193,7 @@ class FilesService:
                 except Exception:
                     logger.warning("Disk-space admin alert failed", exc_info=True)
         else:
-            self._last_disk_alert = 0.0  # back above the threshold: the next dip alerts again
+            self._last_disk_alert = None  # back above the threshold: the next dip alerts again
 
     EXPIRY_WARNING_HOURS = 24  # how far ahead of a file's own expiry its owner gets pushed a warning
 
