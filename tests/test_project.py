@@ -168,3 +168,16 @@ def test_audit_reports_live_under_docs_audits() -> None:
     """K-09 of the 1.6.3 audit: release audits were committed to the repository root."""
     assert not list(ROOT.glob("AUDIT-*.md"))
     assert (ROOT / "docs" / "audits" / "AUDIT-ziko-media-1.6.3.md").is_file()
+
+
+def test_the_1_6_4_bridge_only_reads_the_1_7_0_formats() -> None:
+    """1.6.4 must never WRITE ZMBLB2 blobs, zmc1 columns or key-store rows: only 1.7.0 does,
+    so a rollback 1.7.0 -> 1.6.4 is safe and 1.6.4 itself never produces data 1.6.3 cannot read."""
+    for path in (ROOT / "zikomedia").glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        assert "MAGIC_V2 +" not in text and 'b"ZMBLB2" +' not in text, path
+        assert '"zmc1:" +' not in text and "PREFIX +" not in text, path
+        assert "INSERT INTO deks" not in text and "INSERT INTO key_refs" not in text, path
+        assert "INSERT INTO jobs" not in text and "INSERT INTO deletion_requests" not in text, path
+    keystore_src = (ROOT / "zikomedia" / "keystore.py").read_text(encoding="utf-8")
+    assert "mode=ro" in keystore_src and ".encrypt(" not in keystore_src

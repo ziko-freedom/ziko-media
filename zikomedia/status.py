@@ -55,6 +55,8 @@ def collect(values: Mapping[str, str], data_dir: Path) -> dict[str, object]:
         "default_expiry_days": config.default_expiry_days, "tenant_quota_mb": config.tenant_quota_mb,
         "database": str(config.db_path), "schema": None, "schema_expected": LATEST,
     }
+    from zikomedia import keystore
+    report["keys"] = keystore.describe(config.keys_dir)  # never contains key material
     if not config.db_path.is_file():
         return report
     conn = sqlite3.connect(f"file:{config.db_path}?mode=ro", uri=True, timeout=5)
@@ -114,7 +116,7 @@ def cmd_status(values: Mapping[str, str], data_dir: Path, *, as_json: bool = Fal
     report["backups"] = backup_summary(backup_dir)
     if as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 1 if report.get("error") else 0
+        return 1 if report.get("error") or _keys_broken(report) else 0
     print("Files service")
     print(f"  enabled           {'yes' if report.get('enabled') else 'no (turn it on in the master bot: /files_setup)'}")
     for key in ("public_url", "bind", "backend", "storage_dir", "max_file_mb", "default_expiry_days",
@@ -127,6 +129,17 @@ def cmd_status(values: Mapping[str, str], data_dir: Path, *, as_json: bool = Fal
         print(f"  storage           {_size(int(report.get('stored_bytes', 0)))}")
         print(f"  downloads         {report.get('downloads', 0)} ({_size(int(report.get('bandwidth_bytes', 0)))})")
         print(f"  active links      {report.get('active_links', 0)}")
+    keys = report.get("keys")
+    if isinstance(keys, dict):
+        print("Key store (per-user keys, written by 1.7.0)")
+        print(f"  directory         {keys['dir']}")
+        if keys["state"] == "absent":
+            print("  state             not set up (normal before 1.7.0)")
+        elif keys["state"] == "ok":
+            print(f"  state             ok, KEK {keys['fingerprint']}, {keys['keys']} key(s), "
+                  f"{keys['destroyed']} destroyed")
+        else:
+            print(f"  state             ERROR: {keys.get('error')}")
     backups = report["backups"]
     assert isinstance(backups, dict)
     print("Backups")
@@ -143,4 +156,9 @@ def cmd_status(values: Mapping[str, str], data_dir: Path, *, as_json: bool = Fal
     if report.get("error"):
         print(f"  error             {report['error']}")
         return 1
-    return 0
+    return 1 if _keys_broken(report) else 0
+
+
+def _keys_broken(report: Mapping[str, object]) -> bool:
+    keys = report.get("keys")
+    return isinstance(keys, dict) and keys.get("state") == "error"

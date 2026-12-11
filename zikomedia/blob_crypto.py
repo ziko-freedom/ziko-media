@@ -133,3 +133,56 @@ def chunks_for_range(plaintext_size: int, start: int, end: int) -> range:
     first = start // CHUNK_SIZE
     last = end // CHUNK_SIZE
     return range(first, last + 1)
+
+
+# ---------------------------------------------------------------------------- ZMBLB2 (read-only)
+# Written by 1.7.0 with a per-user data key from zikomedia/keystore.py; 1.6.4 only READS it.
+# Header (42 bytes): b"ZMBLB2" | key_id (16) | nonce prefix (8) | chunk size (>I) | plaintext
+# length (>Q). Chunk i: AES-256-GCM, nonce = prefix || >I i, AAD = sha256(header) || >I i ||
+# is_last (1 byte). The header is therefore authenticated by every chunk; swapping, dropping or
+# cutting off chunks fails, and the exact on-disk size is checked against the declared length.
+# An empty file is ONE chunk of 0 plaintext bytes (just its tag), so truncation to the header
+# alone is detected as well.
+MAGIC_V2 = b"ZMBLB2"
+HEADER_V2_SIZE = len(MAGIC_V2) + 16 + NONCE_PREFIX_SIZE + 4 + 8  # 42
+MIN_CHUNK_V2 = 64 * 1024
+MAX_CHUNK_V2 = 16 * 1024 * 1024
+
+
+def is_v2(prefix: bytes) -> bool:
+    return prefix[:len(MAGIC_V2)] == MAGIC_V2
+
+
+def parse_header_v2(header: bytes) -> tuple[bytes, bytes, int, int]:
+    """(key_id, nonce_prefix, chunk_size, plaintext_len) of a ZMBLB2 header."""
+    if len(header) != HEADER_V2_SIZE or not is_v2(header):
+        raise BlobCryptoError("not a ZMBLB2 blob (bad magic or truncated header)")
+    pos = len(MAGIC_V2)
+    key_id = header[pos:pos + 16]
+    nonce_prefix = header[pos + 16:pos + 16 + NONCE_PREFIX_SIZE]
+    chunk_size, plaintext_len = struct.unpack(">IQ", header[pos + 16 + NONCE_PREFIX_SIZE:])
+    if not MIN_CHUNK_V2 <= chunk_size <= MAX_CHUNK_V2:
+        raise BlobCryptoError("ZMBLB2 header has an invalid chunk size")
+    return key_id, nonce_prefix, chunk_size, plaintext_len
+
+
+def chunk_count_v2(plaintext_len: int, chunk_size: int) -> int:
+    return max(1, (plaintext_len + chunk_size - 1) // chunk_size)
+
+
+def disk_size_v2(plaintext_len: int, chunk_size: int) -> int:
+    return HEADER_V2_SIZE + plaintext_len + chunk_count_v2(plaintext_len, chunk_size) * TAG_SIZE
+
+
+def chunk_aad_v2(header: bytes, chunk_index: int, is_last: bool) -> bytes:
+    import hashlib
+    return hashlib.sha256(header).digest() + struct.pack(">IB", chunk_index, 1 if is_last else 0)
+
+
+def decrypt_chunk_v2(dek: bytes, header: bytes, nonce_prefix: bytes, chunk_index: int,
+                     is_last: bool, ciphertext: bytes) -> bytes:
+    try:
+        return AESGCM(dek).decrypt(_chunk_nonce(nonce_prefix, chunk_index), ciphertext,
+                                   chunk_aad_v2(header, chunk_index, is_last))
+    except Exception as exc:  # InvalidTag: tampering, reordering, truncation or the wrong key
+        raise BlobCryptoError(f"ZMBLB2 chunk {chunk_index} failed to authenticate/decrypt") from exc

@@ -39,9 +39,22 @@ class FilesService:
                  backend: StorageBackend | None = None, admin_ids: Iterable[int] = ()) -> None:
         self.config = config
         self.admin_ids = frozenset(admin_ids)
+        # Per-user key store written by 1.7.0 (read-only here). Absent on every install before
+        # 1.7.0 -> None. A half-present or unsafe key store is logged loudly but does not stop the
+        # platform: plain files keep working, and every encrypted item then fails with a clear
+        # error instead of being served as ciphertext.
+        self.keystore: Any = None
+        self.keystore_error: str | None = None
+        if store is None or backend is None:
+            from zikomedia.keystore import KeyStore, KeyStoreError
+            try:
+                self.keystore = KeyStore.open(config.keys_dir)
+            except (KeyStoreError, OSError) as exc:
+                self.keystore_error = str(exc)
+                logger.critical("Key store unusable (%s); encrypted files and names cannot be read", exc)
         self.store = store or FileStore(
             config.db_path, max_file_mb=config.max_file_mb, default_expiry_days=config.default_expiry_days,
-            max_expiry_days=config.max_expiry_days, quota_mb=config.tenant_quota_mb)
+            max_expiry_days=config.max_expiry_days, quota_mb=config.tenant_quota_mb, keystore=self.keystore)
         # `or None`: a config built directly (not via from_env) may have encrypt_blobs=True but an
         # empty blob_key -- passing b"" would make AESGCM raise on the first upload. The key is
         # always passed for READING when one exists (from_env loads an existing key file even
@@ -49,7 +62,8 @@ class FilesService:
         blob_key = config.blob_key or None
         self.backend = backend or LocalBackend(
             config.storage_dir,
-            encryption_key=blob_key if config.encrypt_blobs else None, read_key=blob_key)
+            encryption_key=blob_key if config.encrypt_blobs else None, read_key=blob_key,
+            keystore=self.keystore)
         self.ingestor = Ingestor(self.backend)
         self.hooks = PlatformHooks()
         self.usernames: dict[int, str] = {}  # tenant_id -> bot username (for t.me delivery links)

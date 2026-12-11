@@ -31,6 +31,8 @@
                           opts back in -- even if ZM_CARD_NUMBER/ZM_CARD_HOLDER are also set.
     ZM_CARD_NUMBER        card-to-card payment card number shown to an owner upgrading a plan (default empty = payment flow hidden; also requires ZM_ENABLE_MANUAL_PAYMENT=1)
     ZM_CARD_HOLDER        name shown alongside ZM_CARD_NUMBER (default empty)
+    ZM_KEYS_DIR           per-user key store written by 1.7.0 (default /etc/ziko-media/keys, kept
+                          outside the data dir so backups never contain it). 1.6.4 only reads it.
 """
 from __future__ import annotations
 
@@ -79,6 +81,9 @@ class FilesConfig:
     manual_payment_enabled: bool = False
     card_number: str = ""
     card_holder: str = ""
+    # Per-user data keys written by 1.7.0 (zikomedia/keystore.py). Outside the data directory on
+    # purpose, so backups never contain it. 1.6.4 only reads it, and only if it exists.
+    keys_dir: Path = Path("/etc/ziko-media/keys")
 
     @property
     def manual_payment_configured(self) -> bool:
@@ -176,6 +181,7 @@ class FilesConfig:
             manual_payment_enabled=manual_payment_enabled,
             card_number=card_number,
             card_holder=card_holder,
+            keys_dir=Path(get("ZM_KEYS_DIR", "/etc/ziko-media/keys")).expanduser(),
         )
 
     def with_secret(self, key: bytes) -> FilesConfig:

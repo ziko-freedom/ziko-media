@@ -175,3 +175,23 @@ matched the plain `.tar.gz` suffix, so `.enc` exports -- each one a copy of ever
 plaintext backup -- accumulated forever. "Export encrypted backup" also now tells the operator
 the exact path of the plaintext backup it was built from, which is NOT deleted automatically (it
 is kept for Rollback) and holds the same secrets as the `.enc` copy.
+
+
+## 1.6.4 bridge: reading the 1.7.0 formats
+
+1.6.4 can READ, but never write, what 1.7.0 will write (full design: `docs/DESIGN-1.7.0.md`), so a
+rollback from 1.7.0 to 1.6.4 keeps everything readable:
+
+* `zikomedia/keystore.py`: the key-encryption key (`<ZM_KEYS_DIR>/kek`, 32 bytes, mode 0640 or
+  stricter) and `keystore.sqlite3` (per-user data keys, wrapped with the KEK). Default
+  `ZM_KEYS_DIR=/etc/ziko-media/keys`, outside the data dir, so no backup contains them. Opened
+  read-only and only if present; a half-present or world-readable key store is reported (log +
+  `ziko-media status`, exit 1) and nothing encrypted is then served.
+* `ZMBLB2` blobs (`blob_crypto.py`, `LocalBackend._read_v2`): per-user key, header authenticated by
+  every chunk, last-chunk flag and exact size check (swapped, dropped, truncated or extended data
+  fails). Also decrypted before any Telegram re-upload.
+* `zmc1:` columns (`column_crypto.py`): `files.name`, `files.tg_file_id`, `audit.detail`,
+  `payment_receipts.photo_file_id`/`photo_unique_id`, AAD bound to table, column and row id.
+  Decoded in the store's row readers; a missing or destroyed key raises an error, never shows
+  ciphertext. Known limit: file-name search and name sorting do not see inside encrypted names.
+* Migration 13: empty `jobs`, `deletion_requests` and `key_refs` tables (no key material).

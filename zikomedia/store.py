@@ -253,20 +253,36 @@ class Session:
         return self.scope == MASTER_SCOPE
 
 
-def _file(row: Any) -> FileRecord:
+def _col(keystore: Any, table: str, column: str, row_id: int, value: Any) -> Any:
+    """Decodes a ``zmc1:`` column written by 1.7.0 (zikomedia/column_crypto.py); plain values pass
+    through. Raises ColumnCryptoError rather than ever returning ciphertext."""
+    from zikomedia import column_crypto
+    return column_crypto.decode(value, table=table, column=column, row_id=row_id, keystore=keystore)
+
+
+def _file(row: Any, keystore: Any = None) -> FileRecord:
     keys = row.keys()
+    fid = int(row["id"])
     return FileRecord(
         id=row["id"], tenant_id=row["tenant_id"], uploader_id=row["uploader_id"],
-        blob_id=row["blob_id"], name=row["name"], mime=row["mime"], kind=row["kind"],
+        blob_id=row["blob_id"], name=_col(keystore, "files", "name", fid, row["name"]),
+        mime=row["mime"], kind=row["kind"],
         size=row["size"], created_at=row["created_at"], expires_at=row["expires_at"],
         deleted_at=row["deleted_at"], downloads=row["downloads"], bytes_served=row["bytes_served"],
         sha256=row["sha256"] if "sha256" in keys else "",
         storage_key=row["storage_key"] if "storage_key" in keys else "",
-        tg_file_id=row["tg_file_id"] if "tg_file_id" in keys else None,
+        tg_file_id=_col(keystore, "files", "tg_file_id", fid, row["tg_file_id"]) if "tg_file_id" in keys else None,
         storage=row["storage"] if "storage" in keys else "local",
         auto_named=bool(row["auto_named"]) if "auto_named" in keys else False,
         held_at=row["held_at"] if "held_at" in keys else None,
     )
+
+
+def _audit_row(row: Any, keystore: Any) -> dict[str, Any]:
+    item = dict(row)
+    item["detail"] = _col(keystore, "audit", "detail", int(row["id"]), row["detail"])
+    item.pop("id", None)  # same keys as before 1.6.4 for every caller
+    return item
 
 
 def _link(row: Any) -> LinkRecord:
@@ -299,9 +315,11 @@ class FileStore:
     def __init__(
         self, path: Path, *, max_file_mb: int = 20, default_expiry_days: int = 30,
         max_expiry_days: int = 365, quota_mb: int = 2048,
-        clock: Callable[[], datetime] | None = None,
+        clock: Callable[[], datetime] | None = None, keystore: Any = None,
     ) -> None:
         self.path = Path(path)
+        # zikomedia.keystore.KeyStore or None: decodes ``zmc1:`` columns written by 1.7.0.
+        self.keystore = keystore
         self.defaults = {"max_file_mb": max_file_mb, "default_expiry_days": default_expiry_days,
                          "quota_mb": quota_mb}
         self.max_expiry_days = max_expiry_days
@@ -587,13 +605,15 @@ class FileStore:
         return await self.get_plan(plan_id) if changed else None
 
     # ------------------------------------------------------------------ payment receipts (admin review)
-    @staticmethod
-    def _receipt_from_row(row: Any) -> ReceiptRecord:
+    def _receipt_from_row(self, row: Any) -> ReceiptRecord:
         keys = row.keys()
+        rid = int(row["id"])
         return ReceiptRecord(
             id=row["id"], tenant_id=row["tenant_id"], requested_by=row["requested_by"],
-            plan_id=row["plan_id"], amount_toman=row["amount_toman"], photo_file_id=row["photo_file_id"],
-            photo_unique_id=row["photo_unique_id"] if "photo_unique_id" in keys else None,
+            plan_id=row["plan_id"], amount_toman=row["amount_toman"],
+            photo_file_id=_col(self.keystore, "payment_receipts", "photo_file_id", rid, row["photo_file_id"]),
+            photo_unique_id=(_col(self.keystore, "payment_receipts", "photo_unique_id", rid, row["photo_unique_id"])
+                             if "photo_unique_id" in keys else None),
             photo_sha256=row["photo_sha256"] if "photo_sha256" in keys else None,
             status=row["status"], submitted_at=row["submitted_at"],
             reviewed_by=row["reviewed_by"], reviewed_at=row["reviewed_at"], note=row["note"])
@@ -676,15 +696,15 @@ class FileStore:
         return result
 
     # ------------------------------------------------------------------ content reports (public)
-    @staticmethod
-    def _report_from_row(row: Any) -> ReportRecord:
+    def _report_from_row(self, row: Any) -> ReportRecord:
         keys = row.keys()
         return ReportRecord(
             id=row["id"], tenant_id=row["tenant_id"], file_id=row["file_id"], link_id=row["link_id"],
             reason=row["reason"], detail=row["detail"], reporter_client=row["reporter_client"],
             status=row["status"], reported_at=row["reported_at"],
             resolved_by=row["resolved_by"], resolved_at=row["resolved_at"],
-            file_name=row["file_name"] if "file_name" in keys else None,
+            file_name=(_col(self.keystore, "files", "name", int(row["file_id"]), row["file_name"])
+                       if "file_name" in keys else None),
             file_held=bool(row["file_held_at"]) if "file_held_at" in keys else False)
 
     async def file_report(
@@ -838,7 +858,7 @@ class FileStore:
         rows = await self._fetchall(
             f"SELECT {_FILE_COLUMNS} FROM {_FILE_FROM} WHERE f.tenant_id = ? AND f.id IN ({marks})",
             (link.tenant_id, *ids))
-        by_id = {int(r["id"]): _file(r) for r in rows}
+        by_id = {int(r["id"]): _file(r, self.keystore) for r in rows}
         return [by_id[i] for i in ids if i in by_id]
 
     def _judge(self, link: LinkRecord, records: list[FileRecord], row: Any) -> LinkView:
@@ -942,7 +962,8 @@ class FileStore:
             "ORDER BY tenant_id, expires_at ASC", (now, cutoff))
         grouped: dict[int, list[tuple[int, str, str]]] = {}
         for row in rows:
-            grouped.setdefault(row["tenant_id"], []).append((row["id"], row["name"], row["expires_at"]))
+            name = _col(self.keystore, "files", "name", int(row["id"]), row["name"])
+            grouped.setdefault(row["tenant_id"], []).append((row["id"], name, row["expires_at"]))
         return grouped
 
     async def mark_expiry_notice_sent(self, file_ids: Iterable[int]) -> None:
@@ -1156,9 +1177,9 @@ class FileStore:
 
     async def audit_global(self, *, limit: int = 200, offset: int = 0) -> list[dict[str, Any]]:
         rows = await self._fetchall(
-            "SELECT tenant_id, actor, action, target, detail, at FROM audit ORDER BY id DESC "
+            "SELECT id, tenant_id, actor, action, target, detail, at FROM audit ORDER BY id DESC "
             "LIMIT ? OFFSET ?", (limit, offset))
-        return [dict(r) for r in rows]
+        return [_audit_row(r, self.keystore) for r in rows]
 
     async def audit_platform(self, actor: str, action: str, target: str = "", detail: str = "") -> None:
         now = self.now()
@@ -1522,7 +1543,7 @@ class TenantFiles:
         if not include_deleted:
             sql += f" AND {_FILE_USABLE}"
         row = await self.store._fetchone(sql, (int(file_id), self.tenant_id))
-        return _file(row) if row else None
+        return _file(row, self.store.keystore) if row else None
 
     async def list_files(
         self, *, query: str = "", kind: str = "", uploader_id: int | None = None,
@@ -1565,7 +1586,7 @@ class TenantFiles:
         rows = await self.store._fetchall(
             f"SELECT {_FILE_COLUMNS} FROM {_FILE_FROM} WHERE {clause} "
             f"ORDER BY {order_sql} LIMIT ? OFFSET ?", [*params, max(1, min(limit, 500)), max(0, offset)])
-        return [_file(r) for r in rows], int(total)
+        return [_file(r, self.store.keystore) for r in rows], int(total)
 
     async def set_file_expiry(self, file_id: int, expires_at: str | None, *, actor: str) -> bool:
         tid = self.tenant_id
@@ -1802,7 +1823,8 @@ class TenantFiles:
         rows = await self.store._fetchall(
             f"SELECT {_LINK_COLUMNS}, f.name AS file_name FROM links l JOIN files f ON f.id = l.file_id "
             f"WHERE {' AND '.join(where)} ORDER BY l.id DESC LIMIT ? OFFSET ?", [*params, limit, offset])
-        return [(_link(r), r["file_name"]) for r in rows]
+        keystore = self.store.keystore
+        return [(_link(r), _col(keystore, "files", "name", int(r["file_id"]), r["file_name"])) for r in rows]
 
     async def revoke_link(self, link_id: int, *, actor: str) -> bool:
         now = self.store.now()
@@ -1868,9 +1890,9 @@ class TenantFiles:
 
     async def audit_log(self, *, limit: int = 200, offset: int = 0) -> list[dict[str, Any]]:
         rows = await self.store._fetchall(
-            "SELECT tenant_id, actor, action, target, detail, at FROM audit WHERE tenant_id = ? "
+            "SELECT id, tenant_id, actor, action, target, detail, at FROM audit WHERE tenant_id = ? "
             "ORDER BY id DESC LIMIT ? OFFSET ?", (self.tenant_id, limit, offset))
-        return [dict(r) for r in rows]
+        return [_audit_row(r, self.store.keystore) for r in rows]
 
     async def audit(self, actor: str, action: str, target: str = "", detail: str = "") -> None:
         async def work(conn: aiosqlite.Connection) -> None:

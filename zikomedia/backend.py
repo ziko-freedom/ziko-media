@@ -158,8 +158,11 @@ class LocalBackend:
     name = "local"
 
     def __init__(self, root: Path, encryption_key: bytes | None = None, *,
-                 read_key: bytes | None = None) -> None:
+                 read_key: bytes | None = None, keystore: Any = None) -> None:
         self.root = Path(root)
+        # zikomedia.keystore.KeyStore (or None): resolves the per-user data key of a ZMBLB2 blob
+        # written by 1.7.0. 1.6.4 never writes ZMBLB2 itself.
+        self._keystore = keystore
         self.incoming = self.root / "incoming"
         # encryption_key: NEW writes are encrypted with it (None: written as plain bytes).
         # read_key: decrypts blobs already encrypted on disk; defaults to encryption_key. Kept
@@ -262,6 +265,10 @@ class LocalBackend:
         try:
             from zikomedia import blob_crypto
             header = await asyncio.to_thread(fh.read, blob_crypto.HEADER_SIZE)
+            if blob_crypto.is_v2(header):
+                async for piece in self._read_v2(fh, header, start, end):
+                    yield piece
+                return
             if blob_crypto.is_encrypted(header):
                 if self._read_key is None:
                     raise StorageError("blob is encrypted but no blob encryption key is configured")
@@ -297,6 +304,45 @@ class LocalBackend:
                 yield chunk
         finally:
             await asyncio.to_thread(fh.close)
+
+    async def _read_v2(self, fh: Any, prefix: bytes, start: int, end: int | None) -> AsyncIterator[bytes]:
+        """ZMBLB2 (blob_crypto.py): per-user key from the key store, authenticated header, exact
+        size check, then only the chunks covering [start, end] are read and decrypted."""
+        from zikomedia import blob_crypto
+        from zikomedia.keystore import KeyStoreError
+        header = prefix + await asyncio.to_thread(fh.read, blob_crypto.HEADER_V2_SIZE - len(prefix))
+        key_id, nonce_prefix, chunk_size, plaintext_len = blob_crypto.parse_header_v2(header)
+        disk_size = await asyncio.to_thread(lambda: os.fstat(fh.fileno()).st_size)
+        if disk_size != blob_crypto.disk_size_v2(plaintext_len, chunk_size):
+            raise blob_crypto.BlobCryptoError("ZMBLB2 blob is truncated or has extra bytes")
+        if self._keystore is None:
+            raise StorageError("blob uses a per-user key (ZMBLB2) but no key store is configured")
+        try:
+            dek = await asyncio.to_thread(self._keystore.dek, key_id)
+        except KeyStoreError as exc:
+            raise StorageError(f"blob key unavailable: {exc}") from exc
+        chunks = blob_crypto.chunk_count_v2(plaintext_len, chunk_size)
+        if plaintext_len == 0:
+            # Still authenticate the single (empty) chunk, so a forged header cannot pass.
+            raw = await asyncio.to_thread(fh.read, blob_crypto.TAG_SIZE)
+            blob_crypto.decrypt_chunk_v2(dek, header, nonce_prefix, 0, True, raw)
+            return
+        last_byte = plaintext_len - 1 if end is None else min(end, plaintext_len - 1)
+        if start > last_byte:
+            return
+        index = start // chunk_size
+        await asyncio.to_thread(fh.seek, blob_crypto.HEADER_V2_SIZE + index * (chunk_size + blob_crypto.TAG_SIZE))
+        while index * chunk_size <= last_byte:
+            is_last = index == chunks - 1
+            length = (plaintext_len - index * chunk_size) if is_last else chunk_size
+            raw = await asyncio.to_thread(fh.read, length + blob_crypto.TAG_SIZE)
+            plain = blob_crypto.decrypt_chunk_v2(dek, header, nonce_prefix, index, is_last, raw)
+            base = index * chunk_size
+            lo = max(start, base) - base
+            hi = min(last_byte, base + len(plain) - 1) - base
+            if lo <= hi:
+                yield plain[lo:hi + 1]
+            index += 1
 
     def sweep_incoming(self, older_than_seconds: float = 86400) -> int:
         """Removes upload leftovers of crashed processes."""
@@ -341,7 +387,9 @@ class LocalBackend:
                 header = fh.read(blob_crypto.HEADER_SIZE)
         except OSError:
             return False
-        return blob_crypto.is_encrypted(header)
+        # ZMBLB2 too (1.6.4): otherwise a 1.7.0 per-user-key blob would go to Telegram as
+        # raw ciphertext through FSInputFile.
+        return blob_crypto.is_encrypted(header) or blob_crypto.is_v2(header)
 
 
 _DECRYPTING_INPUT_FILE_CLASS: type | None = None

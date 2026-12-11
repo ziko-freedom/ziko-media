@@ -336,6 +336,51 @@ CREATE INDEX ix_receipts_photo_sha256 ON payment_receipts (photo_sha256) WHERE p
 -- unchanged. NULL = not held, which is every existing file.
 ALTER TABLE files ADD COLUMN held_at TEXT;
 """),
+    (13, """
+-- 1.6.4 bridge (docs/DESIGN-1.7.0.md): the tables 1.7.0 writes, created EMPTY here so a rollback
+-- from 1.7.0 to 1.6.4 needs no schema change. Nothing in 1.6.4 inserts into them.
+-- Persistent job queue (uploads, re-encryption, user deletion, campaigns).
+CREATE TABLE jobs (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    tenant_id INTEGER,
+    payload TEXT NOT NULL DEFAULT '{}',
+    state TEXT NOT NULL DEFAULT 'queued'
+        CHECK (state IN ('queued', 'running', 'paused', 'done', 'failed', 'cancelled')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    next_run_at TEXT NOT NULL,
+    lease_owner TEXT,
+    lease_until TEXT,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX ix_jobs_ready ON jobs (state, next_run_at);
+-- Full user-data deletion requests. user_ref is a keyed hash, never the Telegram user id.
+CREATE TABLE deletion_requests (
+    id INTEGER PRIMARY KEY,
+    tenant_id INTEGER NOT NULL CHECK (tenant_id >= 0),
+    user_ref TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'running', 'done', 'failed', 'cancelled')),
+    counts TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    done_at TEXT
+);
+CREATE INDEX ix_deletion_requests_state ON deletion_requests (state, created_at);
+-- Which user each per-user data key belongs to. NO key material here (that lives in the key
+-- store outside the data dir, zikomedia/keystore.py): only the id, owner and KEK fingerprint.
+CREATE TABLE key_refs (
+    key_id TEXT PRIMARY KEY CHECK (length(key_id) = 32),
+    tenant_id INTEGER NOT NULL CHECK (tenant_id >= 0),
+    user_id INTEGER NOT NULL,
+    kek_fingerprint TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    destroyed_at TEXT
+);
+CREATE INDEX ix_key_refs_owner ON key_refs (tenant_id, user_id);
+"""),
 )
 
 LATEST = MIGRATIONS[-1][0]
