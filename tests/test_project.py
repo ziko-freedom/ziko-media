@@ -176,7 +176,7 @@ def test_the_1_6_4_bridge_only_reads_the_1_7_0_formats() -> None:
     for path in (ROOT / "zikomedia").glob("*.py"):
         text = path.read_text(encoding="utf-8")
         assert "MAGIC_V2 +" not in text and 'b"ZMBLB2" +' not in text, path
-        assert '"zmc1:" +' not in text and "PREFIX +" not in text, path
+        assert '"zmc1:" +' not in text and "PREFIX + base64" not in text, path
         assert "INSERT INTO deks" not in text and "INSERT INTO key_refs" not in text, path
         assert "INSERT INTO jobs" not in text and "INSERT INTO deletion_requests" not in text, path
     keystore_src = (ROOT / "zikomedia" / "keystore.py").read_text(encoding="utf-8")

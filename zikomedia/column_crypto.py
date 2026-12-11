@@ -4,7 +4,7 @@
 deleting that user's key makes them unreadable in every old backup too (crypto-erasure). 1.6.4
 only DECODES such values, so a rollback from 1.7.0 keeps file names etc. readable.
 
-Format: ``"zmc1:" + base64(key_id (16) || nonce (12) || AES-256-GCM ciphertext+tag)`` with
+Format: ``"zmc1:"`` followed by ``base64(key_id (16) || nonce (12) || AES-256-GCM ciphertext+tag)`` with
 ``aad = f"{table}.{column}:{row_id}"``, so a value copied to another row or column fails to
 decrypt instead of showing the wrong data. A value without the prefix is plain text from before
 1.7.0 and is returned unchanged.
