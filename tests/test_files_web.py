@@ -944,3 +944,23 @@ async def test_a_child_owner_cannot_resolve_another_tenants_report(tmp_path: Pat
     finally:
         await client.close()
         await svc.store.close()
+
+
+async def test_the_streamed_file_itself_carries_the_security_headers(tmp_path: Path) -> None:
+    """B-01 of the 1.6.3 audit: raw() prepares a StreamResponse, so headers the middleware adds
+    afterwards never reach the client -- the file went out without nosniff/CSP."""
+    svc, client, _ = await client_for(tmp_path)
+    file = await store_blob(svc, 101, DATA, name="page.html")
+    _link, token = await svc.for_tenant(101).create_link(file.id, created_by=7)
+    try:
+        for headers in ({}, {"Range": "bytes=0-99"}):
+            resp = await client.get(f"/d/{token}/raw", headers=headers)
+            assert resp.status in (200, 206)
+            assert resp.headers["X-Content-Type-Options"] == "nosniff"
+            assert resp.headers["Content-Security-Policy"].endswith("; sandbox")
+            assert resp.headers["X-Frame-Options"] == "DENY"
+            assert resp.headers["Content-Disposition"].startswith("attachment;")
+            await resp.read()
+    finally:
+        await client.close()
+        await svc.store.close()

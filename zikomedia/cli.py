@@ -1069,7 +1069,17 @@ def rollback_code_and_data(values: dict[str, str], archive: Path) -> int:
         return 0 if service_state() == "active" else 1
     restored_commit_file = data_dir(values) / PRE_UPDATE_COMMIT
     restored_commit_file.write_text(commit + "\n")
-    return subprocess.call(["bash", str(APP_DIR / "install.sh"), "--rollback"])
+    code = subprocess.call(["bash", str(APP_DIR / "install.sh"), "--rollback"])
+    if code != 0 and service_state() != "active":
+        # install.sh stopped before starting anything (e.g. the recorded commit is not in the
+        # checkout): never leave the platform down (finding B-03 of the 1.6.3 audit). The code
+        # is unchanged (still the newer release) and runs on the restored data, so it migrates
+        # it forward again; nothing is lost -- the data from before this rollback is at `safety`.
+        restart_service("start")
+        fail(f"the code rollback failed (exit {code}); the service was started again on the "
+             f"current code with the restored data. The data from before this rollback is kept "
+             f"at {safety}. Check the output above, then retry or restore that copy.")
+    return code
 
 
 def restore_menu(menu: Menu, values: dict[str, str]) -> None:
@@ -1244,7 +1254,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         from zikomedia.status import cmd_status
         if not args.json:
             print(f"ZIKO Media {__version__} - service: {service_state()}")
-        return cmd_status(values, data_dir(values), as_json=args.json)
+        return cmd_status(values, data_dir(values), as_json=args.json, backup_dir=BACKUP_DIR)
     if args.command == "check":
         show_connectivity(values)
         return 0

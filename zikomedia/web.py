@@ -535,6 +535,9 @@ class FilesWeb:
             "Content-Disposition": content_disposition(file.name),
             "Accept-Ranges": "bytes", "ETag": etag, "Cache-Control": "private, no-store",
             "Content-Length": str(max(0, end - start + 1)),
+            # The uploader chose the MIME type: if a browser ever renders the file anyway, it
+            # runs sandboxed (no scripts, no same-origin access) on top of nosniff + attachment.
+            "Content-Security-Policy": CSP + "; sandbox",
         }
         status = 206 if isinstance(rng, tuple) else 200
         if status == 206:
@@ -566,6 +569,7 @@ class FilesWeb:
                 self.parallel.release(client)
         sent = 0
         response = web.StreamResponse(status=status, headers=headers)
+        apply_security_headers(request, response.headers)  # must happen before prepare() (B-01)
         try:
             await response.prepare(request)
             if size:
@@ -1477,18 +1481,11 @@ class FilesWeb:
 FILES_WEB: web.AppKey[FilesWeb] = web.AppKey("files_web", FilesWeb)
 
 
-@web.middleware
-async def security_headers(request: web.Request, handler: Any) -> web.StreamResponse:
-    try:
-        response = await handler(request)
-    except web.HTTPException as exc:
-        response = exc
-        if exc.status >= 500:
-            raise
-    except Exception:
-        logger.exception("Unhandled error in files web server")
-        response = web.Response(status=500, text="internal error")
-    headers = response.headers
+def apply_security_headers(request: web.Request, headers: Any) -> None:
+    """The headers every response carries. Called by the middleware below for normal responses,
+    and by FilesWeb.raw() itself BEFORE prepare(): a streamed download has already sent its
+    headers by the time the middleware runs, so anything added there was silently dropped
+    (finding B-01 of the 1.6.3 audit: the file itself went out without nosniff/CSP)."""
     headers.setdefault("Content-Security-Policy", CSP)
     headers.setdefault("X-Content-Type-Options", "nosniff")
     headers.setdefault("Referrer-Policy", "no-referrer")
@@ -1502,6 +1499,21 @@ async def security_headers(request: web.Request, handler: Any) -> web.StreamResp
         headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     if request.path.startswith("/panel"):
         headers.setdefault("Cache-Control", "no-store")
+
+
+@web.middleware
+async def security_headers(request: web.Request, handler: Any) -> web.StreamResponse:
+    try:
+        response = await handler(request)
+    except web.HTTPException as exc:
+        response = exc
+        if exc.status >= 500:
+            raise
+    except Exception:
+        logger.exception("Unhandled error in files web server")
+        response = web.Response(status=500, text="internal error")
+    if not getattr(response, "prepared", False):  # a streamed download already set them itself (see raw())
+        apply_security_headers(request, response.headers)
     if isinstance(response, web.HTTPException):
         raise response
     return response

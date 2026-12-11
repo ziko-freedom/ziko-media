@@ -162,3 +162,9 @@ def test_no_inline_scripts_or_event_handlers_in_web_pages() -> None:
     for text in literals:  # every HTML fragment the server can emit (comments/docstrings excluded)
         assert "<script>" not in text and not re.search(r"\son[a-z]+=", text), text[:80]
     assert "script-src 'self'" in src
+
+
+def test_audit_reports_live_under_docs_audits() -> None:
+    """K-09 of the 1.6.3 audit: release audits were committed to the repository root."""
+    assert not list(ROOT.glob("AUDIT-*.md"))
+    assert (ROOT / "docs" / "audits" / "AUDIT-ziko-media-1.6.3.md").is_file()

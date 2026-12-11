@@ -339,3 +339,51 @@ def test_cli_main_reads_the_env_before_running_a_command(monkeypatch: object) ->
     import inspect
     src = inspect.getsource(cli.main)
     assert "    values = read_env()\n" in src
+
+
+def test_a_failed_code_rollback_never_leaves_the_service_stopped(tmp_path: Path, monkeypatch: object) -> None:
+    """B-03 of the 1.6.3 audit: install.sh --rollback can exit before starting anything (e.g. the
+    recorded commit is missing); the service must be started again, not left down."""
+    monkeypatch.setattr(cli, "BACKUP_DIR", tmp_path / "backups")  # type: ignore[attr-defined]
+    live = tmp_path / "live"
+    _write(live / "notes.txt", b"before-update")
+    values = {"ZM_DATA_DIR": str(live)}
+    archive = cli.pre_update_backup(values)
+    assert archive is not None
+    _write(live / cli.PRE_UPDATE_COMMIT, b"0123456789abcdef0123456789abcdef01234567\n")
+    events: list[str] = []
+    monkeypatch.setattr(cli, "restart_service", lambda action="restart": events.append(action) or 0)  # type: ignore[attr-defined]
+    monkeypatch.setattr(cli.subprocess, "call", lambda argv: events.append(argv[-1]) or 1)  # type: ignore[attr-defined]
+    monkeypatch.setattr(cli, "service_state", lambda: "inactive")  # type: ignore[attr-defined]
+    assert cli.rollback_code_and_data(values, archive) == 1
+    assert events == ["stop", "--rollback", "start"]
+
+
+def test_status_reports_the_backup_directory(tmp_path: Path, capsys: object) -> None:
+    import json
+    import os
+    import time
+
+    from zikomedia import status
+    backups = tmp_path / "backups"
+    assert status.backup_summary(backups)["state"] == "none"
+    backups.mkdir()
+    old = backups / "ziko-media-20260101T000000Z.tar.gz"
+    new = backups / "ziko-media-20260102T000000Z.tar.gz"
+    for p in (old, new, backups / "pre-update-ziko-media-20260102T000000Z.tar.gz",
+              backups / "ziko-media-20260102T000000Z.tar.gz.enc"):
+        p.write_bytes(b"x" * 10)
+    now = time.time()
+    os.utime(old, (now - 100 * 3600, now - 100 * 3600))
+    os.utime(new, (now - 3600, now - 3600))
+    summary = status.backup_summary(backups, now=now)
+    assert summary["state"] == "ok" and summary["latest"] == new.name
+    assert (summary["regular"], summary["pre_update"], summary["encrypted_exports"]) == (2, 1, 1)
+    assert summary["total_bytes"] == 40
+    os.utime(new, (now - 72 * 3600, now - 72 * 3600))
+    assert status.backup_summary(backups, now=now)["state"] == "stale"
+    assert status.cmd_status({}, tmp_path, as_json=True, backup_dir=backups) == 0
+    report = json.loads(capsys.readouterr().out)  # type: ignore[attr-defined]
+    assert report["backups"]["regular"] == 2
+    status.cmd_status({}, tmp_path, backup_dir=tmp_path / "missing")
+    assert "NO BACKUP YET" in capsys.readouterr().out  # type: ignore[attr-defined]

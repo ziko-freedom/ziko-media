@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -75,8 +76,42 @@ def collect(values: Mapping[str, str], data_dir: Path) -> dict[str, object]:
     return report
 
 
-def cmd_status(values: Mapping[str, str], data_dir: Path, *, as_json: bool = False) -> int:
+DEFAULT_BACKUP_DIR = Path("/var/backups/ziko-media")
+BACKUP_STALE_HOURS = 48  # older than this: "stale" (there is no scheduled backup before 1.7.0)
+
+
+def backup_summary(backup_dir: Path, *, now: float | None = None) -> dict[str, object]:
+    """Read-only summary of the backup directory: newest regular backup and its age, counts per
+    kind, total size. Never opens an archive. Missing/unreadable directory is reported, not raised."""
+    now = time.time() if now is None else now
+    report: dict[str, object] = {"dir": str(backup_dir), "state": "none", "regular": 0,
+                                 "pre_update": 0, "encrypted_exports": 0, "total_bytes": 0,
+                                 "latest": None, "latest_age_hours": None}
+    try:
+        entries = [p for p in backup_dir.iterdir() if p.is_file()]
+    except FileNotFoundError:
+        return report
+    except OSError as exc:
+        report.update(state="unreadable", error=type(exc).__name__)
+        return report
+    regular = [p for p in entries if p.name.startswith("ziko-media-") and p.name.endswith(".tar.gz")]
+    report["regular"] = len(regular)
+    report["pre_update"] = sum(1 for p in entries if p.name.startswith("pre-update-ziko-media-")
+                               and p.name.endswith(".tar.gz"))
+    report["encrypted_exports"] = sum(1 for p in entries if p.name.endswith(".tar.gz.enc"))
+    report["total_bytes"] = sum(p.stat().st_size for p in entries if ".tar.gz" in p.name)
+    if regular:
+        latest = max(regular, key=lambda p: p.stat().st_mtime)
+        age = max(0.0, (now - latest.stat().st_mtime) / 3600)
+        report.update(latest=latest.name, latest_age_hours=round(age, 1),
+                      state="ok" if age <= BACKUP_STALE_HOURS else "stale")
+    return report
+
+
+def cmd_status(values: Mapping[str, str], data_dir: Path, *, as_json: bool = False,
+               backup_dir: Path = DEFAULT_BACKUP_DIR) -> int:
     report = collect(values, data_dir)
+    report["backups"] = backup_summary(backup_dir)
     if as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 1 if report.get("error") else 0
@@ -92,6 +127,19 @@ def cmd_status(values: Mapping[str, str], data_dir: Path, *, as_json: bool = Fal
         print(f"  storage           {_size(int(report.get('stored_bytes', 0)))}")
         print(f"  downloads         {report.get('downloads', 0)} ({_size(int(report.get('bandwidth_bytes', 0)))})")
         print(f"  active links      {report.get('active_links', 0)}")
+    backups = report["backups"]
+    assert isinstance(backups, dict)
+    print("Backups")
+    print(f"  directory         {backups['dir']}")
+    if backups["state"] == "unreadable":
+        print(f"  state             cannot read the directory ({backups.get('error')}); run with sudo")
+    elif backups["state"] == "none":
+        print("  state             NO BACKUP YET - run: sudo ziko-media backup")
+    else:
+        note = "" if backups["state"] == "ok" else f"  STALE (older than {BACKUP_STALE_HOURS} h)"
+        print(f"  latest            {backups['latest']} ({backups['latest_age_hours']} h ago){note}")
+        print(f"  count             {backups['regular']} regular, {backups['pre_update']} pre-update, "
+              f"{backups['encrypted_exports']} encrypted export(s), {_size(int(backups['total_bytes']))}")
     if report.get("error"):
         print(f"  error             {report['error']}")
         return 1
