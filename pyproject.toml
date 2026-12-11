@@ -1,6 +1,6 @@
 [project]
 name = "ziko-media"
-version = "1.6.2"
+version = "1.6.3"
 description = "ZIKO Media: file hosting and download links for Telegram bots (master + child bots)"
 requires-python = ">=3.12"
 dependencies = ["aiogram==3.34.0", "aiosqlite==0.22.1", "cryptography>=46.0.7,<51"]

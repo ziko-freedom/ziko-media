@@ -182,7 +182,6 @@ async def test_my_bots_empty_state_follows_the_platform_language(tmp_path: Path)
 
 
 async def test_my_bots_title_shows_the_count_in_the_chosen_language(tmp_path: Path) -> None:
-    from zikomedia.registry import BotRegistry
     dp, bot, session, registry = await harness(tmp_path, data_dir=tmp_path)
     await registry.add(user_id=ADMIN, bot_id=777000, username="files_bot", token="x" * 10)
     await dp.feed_update(bot, press(ADMIN, PlatformLangCB(to="en").pack()))
