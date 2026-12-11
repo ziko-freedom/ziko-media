@@ -165,7 +165,7 @@ async def test_dedup_reuse_respects_a_lowered_web_limit(tmp_path: Path) -> None:
     message = document_message("f1", "SAME", 1000)
     first = await svc.ingestor.ingest(bot, files, extract(message), uploader_id=9)
     assert first.file.storage == "local" and first.file.web_downloadable
-    svc.store.defaults["max_file_mb"] = 0  # the admin just switched the platform to Telegram only
+    svc.store.set_platform_defaults(max_file_mb=0)  # the admin just switched the platform to Telegram only
     again = await svc.ingestor.ingest(bot, files, extract(message), uploader_id=9)
     assert again.file.storage == "telegram" and not again.file.web_downloadable
     assert again.file.tg_file_id == "f1" and bot.downloads == 1  # no re-download, no new web link

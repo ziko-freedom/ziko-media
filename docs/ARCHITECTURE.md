@@ -17,7 +17,7 @@
   `setup_panel.py` (owner admin wizard) and the plan/payment flow are intentionally Persian-only.
 * Files service (tenant 0 = master bot, tenant N = child bot ID):
   `config`, `runtime_config` (values chosen in `/files_setup`), `migrations` (`files.sqlite3`,
-  `PRAGMA user_version`, 11 versions), `store` (`TenantFiles` binds every query to one tenant;
+  `PRAGMA user_version`, 12 versions), `store` (`TenantFiles` binds every query to one tenant;
   `FileStore` holds platform-level tables with no implicit tenant scope), `backend`
   (content-addressed local storage, streamed + atomic writes), `ingest` (Telegram -> storage),
   `bot` (upload/`/files`/`/panel`), `web` (download pages with Range + web panel + public content
@@ -63,8 +63,76 @@ the expiry changes, so renewing a file's expiry re-arms the warning.
 A public, login-free "report this file" link on the download landing page (same trust level as
 the existing password form) records `tenant_id`/`file_id`/`link_id`/`reason`/`detail` and notifies
 the tenant's owner via the same `notify_tenant` hook -- filing a report never deletes or disables
-the file; a human reviews it in `setup_panel.py`'s pending-reports screen. Rate-limited per-link and
+the file; a human reviews it on the web panel's `/panel/reports` page (`zikomedia/web.py`), not in
+`setup_panel.py` (the Telegram-side settings bot has no reports screen). Rate-limited per-link and
 per-client to deter abuse.
+
+
+## Blob encryption at rest
+
+Finding S10 of the 1.6.0 review: every stored file sat on disk as plain bytes -- anyone with
+filesystem access to the data directory (a misconfigured backup target, a compromised
+unprivileged process on a shared host, a stolen disk) could read every uploaded file directly.
+
+`ZM_ENCRYPT_BLOBS` (default `0` in 1.6.x -- opt-in, see below) encrypts every NEW blob with AES-256-GCM, chunked (1 MiB
+plaintext per chunk, `zikomedia/blob_crypto.py`) so `LocalBackend.read()` can still decrypt an
+arbitrary byte range without reading the whole file first -- required for HTTP Range support in
+`web.py::raw()` and for resumable downloads. Each chunk authenticates independently, so
+corruption anywhere is detected (`BlobCryptoError`), never silently served.
+
+The key lives in `<data dir>/blobs-secret.key` (0600), generated once the same way
+`files-secret.key` already is. **Losing it makes every blob encrypted with it permanently
+unreadable** -- same risk class as losing `bot-tokens.key` or `files-secret.key`, and it is
+already included in every regular "Backup now" (and therefore in an encrypted export's plaintext
+companion, see below). A blob written before this existed has no `ZMBLB` header and streams as
+plain bytes regardless of this setting -- turning it on does not require migrating old files.
+
+Why opt-in for now (1.6.1 audit, F-08/F-12): the key sits in the same data directory and the same
+backups as the files it protects, so it does not yet protect a stolen backup; the `ZMBLB1` header
+is not authenticated; and a rollback to 1.6.0 cannot read encrypted blobs at all. 1.7.0 moves the
+key out of the data dir (KEK/DEK) before this becomes the default. Turning it OFF again is safe:
+an existing `blobs-secret.key` is always loaded for reading (`LocalBackend(read_key=...)`), so
+blobs written while it was on keep being served; only new uploads are stored plain.
+
+
+## Public content reports and the automatic hold
+
+Anyone with a download link can report the file (`/d/<token>/report`, rate-limited per link and
+per address, public CSRF value). The owner and every platform admin are notified. When pending
+reports from `REPORT_AUTO_HIDE_THRESHOLD` (3) **different** clients exist for one file (counted by
+the pseudonymous `reporter_client` tag, so one client re-posting the form counts once), the file is
+put **on hold** (`files.held_at`, migration 12): every link to it resolves to the `held` state
+(HTTP 403, "temporarily unavailable while it is reviewed"), in Telegram and on the web. Nothing on
+the links themselves changes. In `/panel/reports`, "release" lifts the hold and dismisses all
+pending reports on that file; dismissing reports until fewer than the threshold remain also lifts
+it; "disable link" and "delete file" act as before.
+
+
+## Web pages and the CSP
+
+Every response carries `default-src 'none'; script-src 'self'; style-src 'self'; ...`. There is
+exactly one script, `/static/app.js` (`web.py::JS`): it copies the one-time panel login token from
+the URL fragment (`#t=...`, never sent to the server or logged) into the login form, and asks for
+confirmation on any `<form data-confirm="...">`. Inline `<script>` and `on*=` attributes are never
+used (the CSP would silently block them); `tests/test_project.py` checks the source for both.
+
+
+## Update and rollback
+
+`sudo ziko-media update` makes a pre-update backup (kept outside the 14-slot rotation, newest 3),
+records the running commit in `<data dir>/pre-update-commit.txt`, then checks out the newest
+release tag and restarts. A newer release that changes the schema first writes
+`files.sqlite3.pre-v<OLD>-upgrade.bak`.
+
+* `sudo ziko-media rollback --yes` (or menu "Rollback"): stops the service, restores the
+  pre-update backup (data from just before the update), then `install.sh --rollback` moves the
+  code back and starts it. Changes made after the update are kept aside in the dated
+  `*.pre-restore-*` copy of the data dir, not merged.
+* `install.sh --rollback` alone (code only) and the automatic rollback after a failed update call
+  `ensure_db_fits_code`: if the database is newer than the rolled-back code, the pre-migration
+  snapshot is put back and the newer database is kept as `files.sqlite3.v<N>-rolled-back-<time>`.
+* `install.sh` re-executes itself from a copy in `/tmp`, because `git reset --hard` rewrites the
+  very file bash is reading.
 
 
 ## Encrypted backup export
@@ -84,22 +152,26 @@ to the terminal exactly once, and never written to any file on this server -- th
 save it elsewhere before the export proceeds.
 
 To decrypt an exported `.tar.gz.enc` file, run this on YOUR OWN computer (never on the server),
-with `cryptography` installed (`pip install cryptography`) and the private key you saved saved as
+with ZIKO Media installed (`pip install .` from a checkout of this repo, or just this package --
+root/sudo is NOT required for this command) and the private key you saved as
 `backup-private-key.pem`:
 
-```python
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-import struct
-
-blob = open("ziko-media-...tar.gz.enc", "rb").read()
-assert blob[:5] == b"ZMBK1"
-key_len, = struct.unpack(">H", blob[5:7])
-wrapped_key, nonce, ciphertext = blob[7:7+key_len], blob[7+key_len:7+key_len+12], blob[7+key_len+12:]
-private_key = serialization.load_pem_private_key(open("backup-private-key.pem", "rb").read(), password=None)
-aes_key = private_key.decrypt(wrapped_key, padding.OAEP(
-    mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
-data = AESGCM(aes_key).decrypt(nonce, ciphertext, None)
-open("ziko-media-decrypted.tar.gz", "wb").write(data)
+```bash
+ziko-media decrypt-backup --in ziko-media-...tar.gz.enc --key backup-private-key.pem \
+    --out ziko-media-decrypted.tar.gz
 ```
+
+This is a thin wrapper over `zikomedia/backup_crypto.py::decrypt_file` (added in 1.6.1 -- in
+1.6.0 this path existed in the code but no command ever called it, so the only documented way to
+decrypt was a hand-typed Python snippet). It never needs to run on the server and never needs
+root: `decrypt-backup` is handled before the root check in `cli.py::main`.
+
+### Backup/export rotation
+
+Both the regular "Backup now" (`ziko-media-<timestamp>.tar.gz`) and its encrypted export sibling
+(`ziko-media-<timestamp>.tar.gz.enc`) are rotated together, oldest first, keeping `BACKUP_KEEP`
+(14) most recent files in `/var/backups/ziko-media` combined. Before 1.6.1 the rotation glob only
+matched the plain `.tar.gz` suffix, so `.enc` exports -- each one a copy of every secret in the
+plaintext backup -- accumulated forever. "Export encrypted backup" also now tells the operator
+the exact path of the plaintext backup it was built from, which is NOT deleted automatically (it
+is kept for Rollback) and holds the same secrets as the `.enc` copy.

@@ -11,6 +11,12 @@
                           ever stored on this server or given a web download link.
     ZM_BOT_API_URL        local Bot API server, e.g. http://127.0.0.1:8081 (default: Telegram cloud)
     ZM_BOT_API_FILES      host directory of the local server's files (default <data dir>/bot-api)
+    ZM_ENCRYPT_BLOBS      1 to encrypt NEW stored files at rest, AES-256-GCM, chunked (default 0 --
+                          see zikomedia/blob_crypto.py). The key lives in <data dir>/blobs-secret.key,
+                          generated once, and is inside every backup of that dir, so it does not yet
+                          protect a stolen backup (planned for 1.7.0); losing it makes every blob
+                          encrypted with it unreadable. Turning it off again later is safe: blobs
+                          already encrypted stay readable as long as the key file is kept.
     ZM_DEFAULT_EXPIRY_DAYS  default file lifetime in days, 0 = never (default 30)
     ZM_MAX_EXPIRY_DAYS    upper bound for any expiry a tenant may set (default 365)
     ZM_TENANT_QUOTA_MB    default server storage per bot in MB, 0 = unlimited (default 2048)
@@ -19,7 +25,11 @@
     ZM_MAX_PARALLEL_DOWNLOADS  concurrent downloads per client IP (default 4)
     ZM_TRUST_PROXY        1 when a reverse proxy on 127.0.0.1 sets X-Forwarded-For (default 1)
     ZM_CLEANUP_SECONDS    cleanup interval (default 600)
-    ZM_CARD_NUMBER        card-to-card payment card number shown to an owner upgrading a plan (default empty = payment flow hidden)
+    ZM_ENABLE_MANUAL_PAYMENT  1 to allow manual card-to-card payment (default 0 = OFF). Telegram's
+                          Bot Developer Terms of Service require Stars for digital goods, not a
+                          direct bank transfer, so this stays off unless an operator deliberately
+                          opts back in -- even if ZM_CARD_NUMBER/ZM_CARD_HOLDER are also set.
+    ZM_CARD_NUMBER        card-to-card payment card number shown to an owner upgrading a plan (default empty = payment flow hidden; also requires ZM_ENABLE_MANUAL_PAYMENT=1)
     ZM_CARD_HOLDER        name shown alongside ZM_CARD_NUMBER (default empty)
 """
 from __future__ import annotations
@@ -62,8 +72,20 @@ class FilesConfig:
     secret_key: bytes = field(default=b"", repr=False)
     bot_api_url: str = ""
     bot_api_files: Path | None = None
+    encrypt_blobs: bool = False
+    # None unless encrypt_blobs is True (see FilesConfig.from_env / with_secret) -- the 32-byte
+    # AES-256 key loaded from blobs-secret.key, same lifecycle as secret_key/files-secret.key.
+    blob_key: bytes = field(default=b"", repr=False)
+    manual_payment_enabled: bool = False
     card_number: str = ""
     card_holder: str = ""
+
+    @property
+    def manual_payment_configured(self) -> bool:
+        """True only when the operator has BOTH turned on manual card-to-card payment (kill
+        switch, default off -- Telegram requires Stars for digital goods, so this path is
+        off unless an operator deliberately opts back in) AND configured a card number."""
+        return self.manual_payment_enabled and bool(self.card_number)
 
     @property
     def secure_cookies(self) -> bool:
@@ -115,6 +137,15 @@ class FilesConfig:
         max_expiry = integer("ZM_MAX_EXPIRY_DAYS", 365, 1, 3650)
         if default_expiry > max_expiry:
             raise FilesConfigError("ZM_DEFAULT_EXPIRY_DAYS exceeds ZM_MAX_EXPIRY_DAYS")
+        # Kill switch, default OFF: Telegram requires Stars for digital goods, so manual
+        # card-to-card payment stays disabled unless an operator deliberately opts back in,
+        # even if ZM_CARD_NUMBER/ZM_CARD_HOLDER are already set from an earlier version.
+        manual_payment_enabled = get("ZM_ENABLE_MANUAL_PAYMENT", "0") == "1"
+        # S10 of the 1.6.0 review: blobs sat on disk as plain bytes. Opt-in (default OFF) until
+        # 1.7.0 moves the key out of the data dir/backups (F-08 of the 1.6.1 audit) and adds
+        # authenticated headers (F-12): today the key travels inside every backup next to the
+        # files it protects, and a rollback to 1.6.0 cannot read encrypted blobs at all.
+        encrypt_blobs = get("ZM_ENCRYPT_BLOBS", "0") == "1"
         card_number = "".join(get("ZM_CARD_NUMBER", "").split())  # digits/dashes; spaces just for display
         if card_number and (len(card_number) > 32 or not all(ch.isdigit() or ch == "-" for ch in card_number)):
             raise FilesConfigError("ZM_CARD_NUMBER must contain only digits and dashes (max 32 characters)")
@@ -141,6 +172,8 @@ class FilesConfig:
             trust_proxy=get("ZM_TRUST_PROXY", "1") == "1",
             trusted_proxies=_networks(get("ZM_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")),
             cleanup_seconds=integer("ZM_CLEANUP_SECONDS", 600, 30, 86400),
+            encrypt_blobs=encrypt_blobs,
+            manual_payment_enabled=manual_payment_enabled,
             card_number=card_number,
             card_holder=card_holder,
         )
@@ -148,6 +181,10 @@ class FilesConfig:
     def with_secret(self, key: bytes) -> FilesConfig:
         from dataclasses import replace
         return replace(self, secret_key=key)
+
+    def with_blob_key(self, key: bytes) -> FilesConfig:
+        from dataclasses import replace
+        return replace(self, blob_key=key)
 
 
 def _networks(raw: str) -> tuple[str, ...]:

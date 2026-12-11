@@ -60,7 +60,11 @@ class FakeBot:
 
     async def get_file(self, file_id: str) -> Any:
         if file_id == "too-big":
-            raise RuntimeError("Telegram server says - Bad Request: file is too big")
+            # The real exception type (ingest.py only treats TelegramBadRequest as "too big";
+            # a RuntimeError here no longer matched once 1.6.0 narrowed that except clause).
+            from aiogram.exceptions import TelegramBadRequest
+            from aiogram.methods import GetFile
+            raise TelegramBadRequest(method=GetFile(file_id=file_id), message="Bad Request: file is too big")
         return SimpleNamespace(file_size=len(self.blobs[file_id]), file_path=f"documents/{file_id}")
 
     async def download_file(self, path: str, destination: Any = None, timeout: int = 30,

@@ -2,7 +2,9 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    # release/** too (1.6.1 audit F-05): release branches were never tested before merging.
+    branches: [main, "release/**"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
   schedule:
@@ -14,8 +16,14 @@ permissions:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.12", "3.13"]
+        experimental: [false]
+        include:
+          - python-version: "3.14"  # early warning only; does not fail the run
+            experimental: true
+    continue-on-error: ${{ matrix.experimental }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -32,7 +40,9 @@ jobs:
       - name: Lint
         run: ruff check zikomedia tests
       - name: Shell scripts
-        run: bash -n install.sh && bash -n scripts/uninstall.sh && shellcheck --severity=error install.sh scripts/uninstall.sh
+        run: |
+          for f in install.sh scripts/uninstall.sh scripts/publish-and-update.sh; do bash -n "$f"; done
+          shellcheck --severity=error install.sh scripts/uninstall.sh scripts/publish-and-update.sh
       - name: Tests
         run: python -m pytest -q -ra
 

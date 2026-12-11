@@ -320,6 +320,22 @@ CREATE INDEX ix_reports_status ON content_reports (status, reported_at);
 CREATE INDEX ix_reports_tenant ON content_reports (tenant_id, status);
 CREATE INDEX ix_reports_file ON content_reports (file_id);
 """),
+    (12, """
+-- SHA-256 of the receipt photo's actual bytes, as a SECOND duplicate-detection key alongside
+-- photo_unique_id (migration 10). file_unique_id only catches a re-send of the exact same
+-- Telegram message/file; it changes if the same image is re-uploaded from a gallery or a fresh
+-- screenshot is taken of it, which content hashing catches (finding #6 of the 1.6.0 review).
+-- NULL for every receipt submitted before this column existed, and for a download that failed
+-- at submission time -- find_receipts_by_photo() treats NULL the same way it already treats a
+-- NULL photo_unique_id: nothing to compare, never blocks submission either way.
+ALTER TABLE payment_receipts ADD COLUMN photo_sha256 TEXT;
+CREATE INDEX ix_receipts_photo_sha256 ON payment_receipts (photo_sha256) WHERE photo_sha256 IS NOT NULL;
+-- Reversible "on hold" state for a file after enough DISTINCT public reports (web.py::report,
+-- finding F-02 of the 1.6.1 audit): while set, every link to the file resolves to "held"; an
+-- owner/admin releasing it (or dismissing the reports) clears it and the links work again
+-- unchanged. NULL = not held, which is every existing file.
+ALTER TABLE files ADD COLUMN held_at TEXT;
+"""),
 )
 
 LATEST = MIGRATIONS[-1][0]

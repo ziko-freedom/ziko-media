@@ -114,6 +114,14 @@ class ChildManager:
                     BotCommand(command="start", description="راهنما"),
                     BotCommand(command="files", description="فایلها و لینکهای دانلود"),
                     BotCommand(command="panel", description="ورود به پنل وب"),
+                    # Telegram's Bot Developer Terms of Service require these to be reachable
+                    # (see zikomedia/bot.py::create_files_router's legal commands); 1.6.0 added
+                    # the handlers but never registered them here, so they stayed invisible in
+                    # Telegram's own command menu.
+                    BotCommand(command="privacy", description="حریم خصوصی"),
+                    BotCommand(command="terms", description="شرایط استفاده"),
+                    BotCommand(command="paysupport", description="پشتیبانی پرداخت"),
+                    BotCommand(command="delete_my_data", description="حذف داده‌های من"),
                 ])
                 self._state[bot_id] = "running"
                 started_at = time.monotonic()

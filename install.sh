@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # ZIKO Media installer and updater (safe to run again; keeps settings and data).
 #   curl -fsSL https://raw.githubusercontent.com/ziko-freedom/ziko-media/main/install.sh | sudo bash
-# Options: --update (non-interactive, keep settings). Env: ZM_REPO, ZM_BRANCH.
+# Options: --update (non-interactive, keep settings), --rollback (code back to before the last
+#   --update; the database schema is brought back with it). Env: ZM_REPO, ZM_BRANCH,
+#   ZM_REQUIRE_SIGNED_TAG=1 (abort an update/first-install instead of falling back to an
+#   unverified branch tip when no GPG-signed vX.Y.Z release tag is found -- see
+#   resolve_update_target() below). This installer itself is still fetched over the pipe above
+#   like any curl|bash installer; THAT download is not signature-checked by anything in this
+#   file (there is nothing yet to check it against before this script has even run) -- review it
+#   before piping to `sudo bash` if that first download is part of your threat model. What this
+#   file DOES verify, every time it updates existing code with --update, is covered below.
 # Separate from ZIKO: own user, service, directories and port; other installations are not touched.
 set -euo pipefail
 
@@ -23,12 +31,93 @@ step() { c "1;36" "==> $*"; }
 ok() { c 32 "    $*"; }
 die() { c 31 "error: $*" >&2; exit 1; }
 
+# Run from a private copy (1.6.2): the `git reset --hard` below rewrites THIS file inside
+# $APP_DIR while bash is still reading it -- bash reads a script as it goes, so the rest of an
+# update/rollback could otherwise run a mix of old and new lines. Not needed for curl | bash.
+if [[ -z "${ZM_INSTALL_COPY:-}" && -f "${BASH_SOURCE[0]:-}" ]]; then
+  ZM_INSTALL_COPY="$(mktemp /tmp/ziko-media-install.XXXXXX)"
+  cp "${BASH_SOURCE[0]}" "$ZM_INSTALL_COPY"
+  export ZM_INSTALL_COPY
+  exec bash "$ZM_INSTALL_COPY" "$@"
+fi
+if [[ -n "${ZM_INSTALL_COPY:-}" ]]; then
+  trap 'rm -f "$ZM_INSTALL_COPY"' EXIT
+fi
+
+# S5 hardening (1.6.1): before, "install.sh --update" did a blind
+# `git fetch` + `git reset --hard origin/$BRANCH` -- whatever the floating branch tip was at
+# that moment, trusted completely, with no signature or version check. This resolves an actual
+# RELEASE instead: the newest `vX.Y.Z` tag reachable from origin/$BRANCH (the same tags
+# scripts/publish-and-update.sh creates), and verifies its GPG signature when one exists.
+#
+# Runs inside a subshell (command substitution) -- callers MUST check its exit status
+# (`target="$(resolve_update_target ...)" || die "..."`), not just use the printed value, because
+# a `die`/`exit` inside this function only terminates that subshell, not the whole script.
+resolve_update_target() {
+  local dir="$1" branch="$2"
+  git -C "$dir" fetch --quiet --tags origin "$branch" >&2
+  local latest_tag
+  latest_tag="$(git -C "$dir" tag --list 'v*' --merged "origin/$branch" --sort=-v:refname 2>/dev/null | head -n1 || true)"
+  if [[ -z "$latest_tag" ]]; then
+    c 33 "    no version tag (v*) found on origin/$branch -- using the branch tip directly, unverified" >&2
+    if [[ "${ZM_REQUIRE_SIGNED_TAG:-0}" -eq 1 ]]; then
+      die "ZM_REQUIRE_SIGNED_TAG=1 but no tag was found on origin/$branch"
+    fi
+    printf '%s' "origin/$branch"
+    return 0
+  fi
+  if git -C "$dir" verify-tag "$latest_tag" >/dev/null 2>&1; then
+    ok "tag $latest_tag has a valid, trusted GPG signature" >&2
+  else
+    c 33 "    tag $latest_tag exists but is NOT verifiably GPG-signed (unsigned, or no trusted key configured here)" >&2
+    if [[ "${ZM_REQUIRE_SIGNED_TAG:-0}" -eq 1 ]]; then
+      die "ZM_REQUIRE_SIGNED_TAG=1 but $latest_tag is not verifiably signed"
+    fi
+  fi
+  printf '%s' "$latest_tag"
+}
+
 [[ $EUID -eq 0 ]] || die "run as root: curl -fsSL .../install.sh | sudo bash"
 
 # --rollback: a separate, minimal path back to the code version recorded by the LAST --update
-# (see PRE_UPDATE_COMMIT_FILE below). Keeps settings and data untouched; only moves the code and
-# reinstalls dependencies for that commit, then restarts the service.
+# (see PRE_UPDATE_COMMIT_FILE below). Keeps settings and files; moves the code back, reinstalls
+# dependencies for that commit, brings the database schema back if the newer release migrated it
+# (ensure_db_fits_code), then restarts the service.
 PRE_UPDATE_COMMIT_FILE="$DATA_DIR/pre-update-commit.txt"
+
+# After the CODE moved back, the database may carry a newer schema than that code knows, and
+# store.py then refuses to start ("schema vN is newer than this release") -- finding F-03 of
+# the 1.6.1 audit. Put back the snapshot the newer release wrote just before it migrated
+# (store.py::_snapshot_before_migration, files.sqlite3.pre-v<OLD>-upgrade.bak) and keep the
+# newer database aside. Changes made after that upgrade are NOT in the snapshot: restore a
+# backup instead if they matter (`sudo ziko-media rollback --yes` restores code + data together).
+ensure_db_fits_code() {
+  local db="$DATA_DIR/files.sqlite3" py="$APP_DIR/.venv/bin/python" code_v db_v snap keep f stamp
+  [[ -f "$db" ]] || return 0
+  code_v="$(cd "$APP_DIR" && "$py" -c 'from zikomedia.migrations import LATEST; print(LATEST)')" \
+    || die "could not read the schema version of the rolled-back code"
+  db_v="$("$py" -c 'import sqlite3, sys; c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True); print(c.execute("PRAGMA user_version").fetchone()[0])' "$db")" \
+    || die "could not read the schema version of $db"
+  if (( db_v <= code_v )); then
+    return 0
+  fi
+  snap="$db.pre-v${code_v}-upgrade.bak"
+  [[ -f "$snap" ]] || die "database schema v$db_v is newer than this code (v$code_v) and $snap does not exist; restore a pre-update backup: sudo ziko-media rollback --yes"
+  step "Database schema v$db_v -> v$code_v"
+  systemctl stop "$SERVICE" 2>/dev/null || true
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  keep="$db.v${db_v}-rolled-back-$stamp"
+  for f in "$db" "$db-wal" "$db-shm"; do
+    if [[ -e "$f" ]]; then mv "$f" "$keep${f#"$db"}"; fi
+  done
+  cp -p "$snap" "$db"
+  # Used up: the next upgrade must write a fresh snapshot, not find this stale one.
+  mv "$snap" "$snap.used-$stamp"
+  chown "$APP_USER:$APP_USER" "$db"
+  chmod 600 "$db"
+  c 33 "    restored the v$code_v snapshot; the newer database is kept at $keep"
+}
+
 if [[ "$ROLLBACK" -eq 1 ]]; then
   [[ -f "$PRE_UPDATE_COMMIT_FILE" ]] || die "no pre-update commit was recorded (run --update at least once first)"
   [[ -d "$APP_DIR/.git" ]] || die "$APP_DIR is not a git checkout; cannot roll back"
@@ -40,6 +129,7 @@ if [[ "$ROLLBACK" -eq 1 ]]; then
   step "Python environment"
   "$APP_DIR/.venv/bin/python" -m pip install --disable-pip-version-check -q --upgrade -r "$APP_DIR/requirements.txt"
   ok "dependencies installed"
+  ensure_db_fits_code
   step "Service"
   systemctl restart "$SERVICE"
   sleep 4
@@ -87,12 +177,18 @@ if [[ -d "$APP_DIR/.git" ]]; then
     # So "install.sh --rollback" has something to go back to if THIS update turns out bad.
     git -C "$APP_DIR" rev-parse HEAD >"$PRE_UPDATE_COMMIT_FILE"
   fi
-  git -C "$APP_DIR" fetch --quiet origin "$BRANCH"
-  git -C "$APP_DIR" reset --quiet --hard "origin/$BRANCH"
+  update_target="$(resolve_update_target "$APP_DIR" "$BRANCH")" \
+    || die "update aborted (see the message above); nothing on this server was changed"
+  git -C "$APP_DIR" reset --quiet --hard "$update_target"
 elif [[ -e "$APP_DIR" ]]; then
   die "$APP_DIR exists but is not a ZIKO Media checkout; move it away first"
 else
   git clone --quiet --branch "$BRANCH" "$REPO" "$APP_DIR"
+  # Same tag resolution/signature check as an update, applied to the very first checkout too --
+  # first install is the single most security-sensitive moment to trust an unverified branch tip.
+  update_target="$(resolve_update_target "$APP_DIR" "$BRANCH")" \
+    || die "install aborted (see the message above); $APP_DIR was cloned but nothing else ran"
+  git -C "$APP_DIR" reset --quiet --hard "$update_target"
 fi
 chmod -R go-w "$APP_DIR"
 ok "version $(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$APP_DIR/zikomedia/__init__.py"), commit $(git -C "$APP_DIR" rev-parse --short HEAD)"
@@ -180,6 +276,8 @@ elif [[ "$UPDATE" -eq 1 && -f "$PRE_UPDATE_COMMIT_FILE" ]]; then
   git -C "$APP_DIR" reset --quiet --hard "$rollback_sha"
   chmod -R go-w "$APP_DIR"
   "$APP_DIR/.venv/bin/python" -m pip install --disable-pip-version-check -q --upgrade -r "$APP_DIR/requirements.txt"
+  # The failed release may already have migrated the database before it crashed.
+  ensure_db_fits_code
   systemctl restart "$SERVICE"
   sleep 4
   if systemctl is-active --quiet "$SERVICE"; then

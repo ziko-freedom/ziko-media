@@ -153,6 +153,10 @@ class FileRecord:
     tg_file_id: str | None = None
     storage: str = "local"  # local | telegram
     auto_named: bool = False  # True: name was made up by us, not sent by the user
+    # Set while the file is on hold after enough distinct public reports (web.py::report); every
+    # link to it then resolves to "held" until an owner/admin releases it. Reversible, unlike a
+    # revoke (migration 12, finding F-02 of the 1.6.1 audit).
+    held_at: str | None = None
 
     @property
     def web_downloadable(self) -> bool:
@@ -176,7 +180,7 @@ class LinkRecord:
 @dataclass(frozen=True, slots=True)
 class LinkView:
     """A resolved download link; ``state`` is ok or the reason it cannot be used."""
-    state: str  # ok | not_found | revoked | expired | exhausted | deleted | suspended
+    state: str  # ok | not_found | revoked | expired | exhausted | deleted | suspended | held
     link: LinkRecord | None = None
     file: FileRecord | None = None
     password_hash: str | None = None
@@ -208,6 +212,9 @@ class ReceiptRecord:
     amount_toman: int
     photo_file_id: str
     photo_unique_id: str | None
+    # Second duplicate-detection key (migration 12): the receipt photo's content hash, distinct
+    # from photo_unique_id (which only catches a re-send of the exact same Telegram message/file).
+    photo_sha256: str | None
     status: str  # pending | approved | rejected
     submitted_at: str
     reviewed_by: int | None
@@ -228,6 +235,10 @@ class ReportRecord:
     reported_at: str
     resolved_by: int | None
     resolved_at: str | None
+    # Populated only by queries that join ``files`` (list_pending_reports); None from a plain
+    # ``SELECT * FROM content_reports`` such as get_report()/resolve_report()/file_report().
+    file_name: str | None = None
+    file_held: bool = False  # same join: the reported file is currently on hold
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,6 +265,7 @@ def _file(row: Any) -> FileRecord:
         tg_file_id=row["tg_file_id"] if "tg_file_id" in keys else None,
         storage=row["storage"] if "storage" in keys else "local",
         auto_named=bool(row["auto_named"]) if "auto_named" in keys else False,
+        held_at=row["held_at"] if "held_at" in keys else None,
     )
 
 
@@ -269,7 +281,8 @@ def _link(row: Any) -> LinkRecord:
 _FILE_COLUMNS = (
     "f.id, f.tenant_id, f.uploader_id, f.blob_id, f.name, f.mime, f.kind, f.size, f.created_at, "
     "f.expires_at, f.deleted_at, f.downloads, f.bytes_served, f.tg_file_id, f.storage, "
-    "COALESCE(b.sha256, '') AS sha256, COALESCE(b.storage_key, '') AS storage_key, f.auto_named"
+    "COALESCE(b.sha256, '') AS sha256, COALESCE(b.storage_key, '') AS storage_key, f.auto_named, "
+    "f.held_at"
 )
 # A file is usable when it is not deleted and its bytes exist (blob on disk, or kept in Telegram).
 _FILE_USABLE = "f.deleted_at IS NULL AND (b.id IS NOT NULL OR f.storage = 'telegram')"
@@ -306,24 +319,47 @@ class FileStore:
         self._settings_cache: dict[int, tuple[TenantSettings, float]] = {}
         self._settings_cache_ttl = 2.0  # seconds
 
+        # tenant_id -> plan expires_at (store clock, ISO) of a cached entry built from a plan:
+        # the entry must not outlive the plan it was built from, whatever the TTL says.
+        self._settings_cache_until: dict[int, str] = {}
+
     def _settings_cache_get(self, tenant_id: int) -> TenantSettings | None:
         cached = self._settings_cache.get(tenant_id)
         if cached is None:
             return None
         settings, cached_at = cached
-        if time.monotonic() - cached_at > self._settings_cache_ttl:
-            del self._settings_cache[tenant_id]
+        until = self._settings_cache_until.get(tenant_id)
+        if time.monotonic() - cached_at > self._settings_cache_ttl or (until is not None and until <= self.now()):
+            self._settings_cache_invalidate(tenant_id)
             return None
         return settings
 
-    def _settings_cache_put(self, tenant_id: int, settings: TenantSettings) -> None:
+    def _settings_cache_put(self, tenant_id: int, settings: TenantSettings,
+                            *, valid_until: str | None = None) -> None:
         self._settings_cache[tenant_id] = (settings, time.monotonic())
+        if valid_until:
+            self._settings_cache_until[tenant_id] = valid_until
+        else:
+            self._settings_cache_until.pop(tenant_id, None)
+
+    def set_platform_defaults(self, **values: int) -> None:
+        """Changes platform-wide defaults (``max_file_mb``, ``quota_mb``, ...) on this running
+        store and drops every cached TenantSettings built from the old values. Assigning to
+        ``store.defaults[...]`` directly would be served stale from the settings cache for up to
+        its TTL (the cause of 3 of the 6 baseline test failures in the 1.6.1 audit)."""
+        unknown = set(values) - set(self.defaults)
+        if unknown:
+            raise KeyError(f"unknown platform default(s): {', '.join(sorted(unknown))}")
+        self.defaults.update({k: int(v) for k, v in values.items()})
+        self._settings_cache_clear()
 
     def _settings_cache_invalidate(self, tenant_id: int) -> None:
         self._settings_cache.pop(tenant_id, None)
+        self._settings_cache_until.pop(tenant_id, None)
 
     def _settings_cache_clear(self) -> None:
         self._settings_cache.clear()
+        self._settings_cache_until.clear()
 
     # ------------------------------------------------------------------ lifecycle
     async def initialize(self) -> None:
@@ -553,10 +589,12 @@ class FileStore:
     # ------------------------------------------------------------------ payment receipts (admin review)
     @staticmethod
     def _receipt_from_row(row: Any) -> ReceiptRecord:
+        keys = row.keys()
         return ReceiptRecord(
             id=row["id"], tenant_id=row["tenant_id"], requested_by=row["requested_by"],
             plan_id=row["plan_id"], amount_toman=row["amount_toman"], photo_file_id=row["photo_file_id"],
-            photo_unique_id=row["photo_unique_id"] if "photo_unique_id" in row.keys() else None,
+            photo_unique_id=row["photo_unique_id"] if "photo_unique_id" in keys else None,
+            photo_sha256=row["photo_sha256"] if "photo_sha256" in keys else None,
             status=row["status"], submitted_at=row["submitted_at"],
             reviewed_by=row["reviewed_by"], reviewed_at=row["reviewed_at"], note=row["note"])
 
@@ -569,18 +607,32 @@ class FileStore:
         row = await self._fetchone("SELECT * FROM payment_receipts WHERE id = ?", (int(receipt_id),))
         return self._receipt_from_row(row) if row is not None else None
 
-    async def find_receipts_by_photo(self, photo_unique_id: str | None, *,
+    async def find_receipts_by_photo(self, photo_unique_id: str | None, *, photo_sha256: str | None = None,
                                      exclude_id: int | None = None) -> list[ReceiptRecord]:
         """Every OTHER receipt (any tenant, any status) for the same photo content, newest first
         -- so a reviewing admin can be warned that a receipt photo was already used, including
         across different child bots/tenants (the exact reuse this is meant to catch). Returns
         [] for ``None`` (nothing to compare: either an old receipt predating this column, or the
-        submission path did not supply one) -- never raises, never blocks submission itself."""
-        if not photo_unique_id:
+        submission path did not supply one) -- never raises, never blocks submission itself.
+
+        ``photo_sha256`` (migration 12) is checked too, as an OR: either match (same Telegram
+        message re-sent -- same file_unique_id, OR the same image bytes re-uploaded/re-screenshotted
+        under a different file_unique_id) counts as a duplicate worth flagging to the reviewer."""
+        if not photo_unique_id and not photo_sha256:
             return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if photo_unique_id:
+            clauses.append("photo_unique_id = ?")
+            params.append(photo_unique_id)
+        if photo_sha256:
+            clauses.append("photo_sha256 = ?")
+            params.append(photo_sha256)
+        where = " OR ".join(clauses)
+        params.append(int(exclude_id or 0))
         rows = await self._fetchall(
-            "SELECT * FROM payment_receipts WHERE photo_unique_id = ? AND id != ? "
-            "ORDER BY submitted_at DESC", (photo_unique_id, int(exclude_id or 0)))
+            f"SELECT * FROM payment_receipts WHERE ({where}) AND id != ? "  # noqa: S608 - clauses are fixed literals above
+            "ORDER BY submitted_at DESC", tuple(params))
         return [self._receipt_from_row(r) for r in rows]
 
     async def review_receipt(
@@ -626,11 +678,14 @@ class FileStore:
     # ------------------------------------------------------------------ content reports (public)
     @staticmethod
     def _report_from_row(row: Any) -> ReportRecord:
+        keys = row.keys()
         return ReportRecord(
             id=row["id"], tenant_id=row["tenant_id"], file_id=row["file_id"], link_id=row["link_id"],
             reason=row["reason"], detail=row["detail"], reporter_client=row["reporter_client"],
             status=row["status"], reported_at=row["reported_at"],
-            resolved_by=row["resolved_by"], resolved_at=row["resolved_at"])
+            resolved_by=row["resolved_by"], resolved_at=row["resolved_at"],
+            file_name=row["file_name"] if "file_name" in keys else None,
+            file_held=bool(row["file_held_at"]) if "file_held_at" in keys else False)
 
     async def file_report(
         self, *, tenant_id: int, file_id: int, link_id: int, reason: str,
@@ -660,17 +715,74 @@ class FileStore:
         assert row is not None
         return self._report_from_row(row)
 
-    async def list_pending_reports(self, *, tenant_id: int | None = None) -> list[ReportRecord]:
+    async def list_pending_reports(
+        self, *, tenant_id: int | None = None, limit: int | None = None, offset: int = 0,
+    ) -> list[ReportRecord]:
         """Every pending report, newest first, optionally restricted to one tenant (a bot owner
-        sees only their own bot's reports; a platform admin passes None to see every tenant's)."""
-        if tenant_id is None:
-            rows = await self._fetchall(
-                "SELECT * FROM content_reports WHERE status = 'pending' ORDER BY reported_at DESC")
-        else:
-            rows = await self._fetchall(
-                "SELECT * FROM content_reports WHERE status = 'pending' AND tenant_id = ? "
-                "ORDER BY reported_at DESC", (int(tenant_id),))
+        sees only their own bot's reports; a platform admin passes None to see every tenant's).
+
+        Joins the reported file's current name in the same query (``f.name AS file_name``, via
+        ``ReportRecord.file_name``) so a caller showing a list no longer issues one extra
+        get_file() per row (N+1, fixed in 1.6.1). ``limit``/``offset`` paginate; ``limit=None``
+        (default, same as before this fix) returns every pending report unbounded.
+        """
+        where = "cr.status = 'pending'"
+        params: list[Any] = []
+        if tenant_id is not None:
+            where += " AND cr.tenant_id = ?"
+            params.append(int(tenant_id))
+        sql = (f"SELECT cr.*, f.name AS file_name, f.held_at AS file_held_at FROM content_reports cr "
+              f"LEFT JOIN files f ON f.id = cr.file_id WHERE {where} ORDER BY cr.reported_at DESC")
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params += [int(limit), int(offset)]
+        rows = await self._fetchall(sql, tuple(params))
         return [self._report_from_row(r) for r in rows]
+
+    async def count_pending_reports(self, *, tenant_id: int | None = None, file_id: int | None = None) -> int:
+        """Total PENDING reports, optionally narrowed to one tenant and/or one file. Used both to
+        show pagination totals and -- in web.py::report() -- to cap how often an owner/admin is
+        notified for the same file or tenant (finding #5 of the 1.6.0 review: an owner could be
+        bombarded with one Telegram message per report, with no overall cap)."""
+        where = "status = 'pending'"
+        params: list[Any] = []
+        if tenant_id is not None:
+            where += " AND tenant_id = ?"
+            params.append(int(tenant_id))
+        if file_id is not None:
+            where += " AND file_id = ?"
+            params.append(int(file_id))
+        row = await self._fetchone(f"SELECT COUNT(*) AS n FROM content_reports WHERE {where}", tuple(params))
+        return int(row["n"]) if row is not None else 0
+
+    async def count_pending_reporters(self, *, tenant_id: int, file_id: int) -> int:
+        """How many DIFFERENT clients (reporter_client, a keyed hash of the address) have a
+        pending report on one file. The auto-hold threshold counts this, not raw reports: one
+        client re-submitting the form must never be able to take a file offline on its own
+        (finding F-02 of the 1.6.1 audit)."""
+        row = await self._fetchone(
+            "SELECT COUNT(DISTINCT reporter_client) AS n FROM content_reports "
+            "WHERE status = 'pending' AND tenant_id = ? AND file_id = ?", (int(tenant_id), int(file_id)))
+        return int(row["n"]) if row is not None else 0
+
+    async def dismiss_pending_reports_for_file(self, *, tenant_id: int, file_id: int, resolved_by: int) -> int:
+        """Dismisses every pending report on one file at once (used when an owner/admin releases
+        a held file: the reports that caused the hold were judged unfounded). Returns the count."""
+        now = self.now()
+
+        async def work(conn: aiosqlite.Connection) -> int:
+            async with conn.execute(
+                "UPDATE content_reports SET status = 'dismissed', resolved_by = ?, resolved_at = ? "
+                "WHERE status = 'pending' AND tenant_id = ? AND file_id = ?",
+                (int(resolved_by), now, int(tenant_id), int(file_id))) as cur:
+                changed = cur.rowcount
+            if changed:
+                await conn.execute(
+                    "INSERT INTO audit (tenant_id, actor, action, target, detail, at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (int(tenant_id), f"admin:{resolved_by}", "report.dismiss_all", str(file_id),
+                     f"{changed} report(s)", now))
+            return int(changed)
+        return int(await self._tx(work))
 
     async def get_report(self, report_id: int) -> ReportRecord | None:
         row = await self._fetchone("SELECT * FROM content_reports WHERE id = ?", (int(report_id),))
@@ -732,7 +844,8 @@ class FileStore:
     def _judge(self, link: LinkRecord, records: list[FileRecord], row: Any) -> LinkView:
         now = self.now()
         alive = [f for f in records if not f.deleted_at]
-        fresh = [f for f in alive if not (f.expires_at and f.expires_at <= now)]
+        visible = [f for f in alive if not f.held_at]  # held: on hold after public reports
+        fresh = [f for f in visible if not (f.expires_at and f.expires_at <= now)]
         usable = tuple(f for f in fresh if f.web_downloadable or f.storage == "telegram")
         common = {"link": link, "file": (usable or alive or records)[0], "password_hash": row["password_hash"],
                   "brand_name": row["brand_name"], "items": usable,
@@ -741,6 +854,8 @@ class FileStore:
             return LinkView("suspended", **common)
         if not alive:
             return LinkView("deleted", **common)
+        if not visible:
+            return LinkView("held", **common)
         if link.revoked_at:
             return LinkView("revoked", **common)
         if (link.expires_at and link.expires_at <= now) or not fresh:
@@ -864,7 +979,7 @@ class FileStore:
             return removed
         return list(await self._tx(work))
 
-    async def prune(self, *, download_days: int = 365, audit_days: int = 365) -> None:
+    async def prune(self, *, download_days: int = 365, audit_days: int = 365, report_days: int = 365) -> None:
         """Deletes rows past retention, in bounded batches (not one unbounded DELETE per table):
         a single multi-million-row DELETE would hold the global write lock (``_tx``'s own
         ``asyncio.Lock``) for its whole duration, blocking every upload/download/panel write in
@@ -876,6 +991,11 @@ class FileStore:
              (iso(now - timedelta(days=1)),)),
             ("downloads", "at <= ?", (iso(now - timedelta(days=download_days)),)),
             ("audit", "at <= ?", (iso(now - timedelta(days=audit_days)),)),
+            # Never prunes a still-PENDING report regardless of age -- only ones already acted
+            # on (resolved/dismissed). Finding #5 of the 1.6.0 review: this table was never
+            # cleaned up at all; reporter_client (an anonymized id) needs a retention policy too.
+            ("content_reports", "status != 'pending' AND reported_at <= ?",
+             (iso(now - timedelta(days=report_days)),)),
         ]
         for table, where, params in jobs:
             await self._prune_table_in_batches(table, where, params)
@@ -887,7 +1007,7 @@ class FileStore:
         for _ in range(self._PRUNE_MAX_BATCHES):
             async def work(conn: aiosqlite.Connection) -> int:
                 cur = await conn.execute(
-                    f"DELETE FROM {table} WHERE rowid IN "  # noqa: S608 - table is one of 4 fixed literals above
+                    f"DELETE FROM {table} WHERE rowid IN "  # noqa: S608 - table is one of 5 fixed literals above
                     f"(SELECT rowid FROM {table} WHERE {where} LIMIT ?)",  # noqa: S608
                     (*params, self._PRUNE_BATCH_SIZE))
                 return cur.rowcount
@@ -1058,7 +1178,7 @@ class TenantFiles:
         self.tenant_id = tenant_id
 
     # ------------------------------------------------------------------ settings
-    async def _effective_defaults(self) -> dict[str, int]:
+    async def _effective_defaults(self) -> dict[str, Any]:
         """Platform defaults (``store.defaults``), overridden by this tenant's active plan for the
         two fields whose tenant_settings column already has a real "unset" state (NULL) distinct
         from "explicitly set to 0/unlimited": quota_mb and default_expiry_days. An explicit
@@ -1075,11 +1195,12 @@ class TenantFiles:
         quota_mb/default_expiry_days above; :meth:`settings` passes them through as-is for
         :func:`tightest_cap` to combine with the tenant's own setting at the point of use.
         """
-        d = dict(self.store.defaults)
+        d: dict[str, Any] = dict(self.store.defaults)
         d["plan_max_file_mb"] = 0
         d["plan_per_user_quota_mb"] = 0
+        d["plan_expires_at"] = None  # when the plan's values below stop applying (None: never/no plan)
         plan_row = await self.store._fetchone(
-            "SELECT p.quota_mb, p.default_expiry_days, p.max_file_mb, p.per_user_quota_mb "
+            "SELECT p.quota_mb, p.default_expiry_days, p.max_file_mb, p.per_user_quota_mb, tp.expires_at "
             "FROM tenant_plan tp "
             "JOIN plans p ON p.id = tp.plan_id "
             "WHERE tp.tenant_id = ? AND (tp.expires_at IS NULL OR tp.expires_at > ?)",
@@ -1089,6 +1210,7 @@ class TenantFiles:
             d["default_expiry_days"] = plan_row["default_expiry_days"]
             d["plan_max_file_mb"] = plan_row["max_file_mb"]
             d["plan_per_user_quota_mb"] = plan_row["per_user_quota_mb"]
+            d["plan_expires_at"] = plan_row["expires_at"]
         return d
 
     async def settings(self) -> TenantSettings:
@@ -1102,7 +1224,7 @@ class TenantFiles:
                                     d["quota_mb"], "", True, None, None, None, web_limit_mb=d["max_file_mb"],
                                     plan_max_file_mb=d["plan_max_file_mb"],
                                     plan_per_user_quota_mb=d["plan_per_user_quota_mb"])
-            self.store._settings_cache_put(self.tenant_id, result)
+            self.store._settings_cache_put(self.tenant_id, result, valid_until=d["plan_expires_at"])
             return result
 
         result = TenantSettings(
@@ -1121,7 +1243,7 @@ class TenantFiles:
             plan_per_user_quota_mb=d["plan_per_user_quota_mb"],
             language=row["language"] if "language" in row.keys() else "fa",
         )
-        self.store._settings_cache_put(self.tenant_id, result)
+        self.store._settings_cache_put(self.tenant_id, result, valid_until=d["plan_expires_at"])
         return result
 
     _SETTING_FIELDS = frozenset({"enabled", "suspended", "upload_policy", "max_file_mb",
@@ -1188,7 +1310,7 @@ class TenantFiles:
 
     async def submit_receipt(
         self, *, requested_by: int, plan_id: int, amount_toman: int, photo_file_id: str,
-        photo_unique_id: str | None = None,
+        photo_unique_id: str | None = None, photo_sha256: str | None = None,
     ) -> ReceiptRecord:
         """Records a card-to-card payment receipt as pending; an admin reviews it later with
         :meth:`FileStore.review_receipt`. Does not touch the tenant's plan by itself.
@@ -1196,7 +1318,12 @@ class TenantFiles:
         ``photo_unique_id`` (Telegram's stable identifier for the photo's actual content, as
         opposed to ``photo_file_id`` which can change for the same photo) is stored only to let
         :meth:`FileStore.find_receipts_by_photo` warn a reviewing admin that the same photo was
-        already submitted elsewhere -- never used to reject or block submission by itself."""
+        already submitted elsewhere -- never used to reject or block submission by itself.
+
+        ``photo_sha256`` (SHA-256 of the actual downloaded bytes, migration 12) is a SECOND
+        detection key for the same purpose: unlike ``photo_unique_id``, it still matches when the
+        same image is re-uploaded fresh or re-screenshotted, which gives Telegram a new
+        file_unique_id. Optional -- a caller that could not download the photo passes None."""
         plan = await self.store.get_plan(plan_id)
         if plan is None or not plan.active:
             raise NotFound("plan not found")
@@ -1206,15 +1333,17 @@ class TenantFiles:
         if not photo_file_id:
             raise ValueError("photo_file_id is required")
         photo_unique_id = (str(photo_unique_id).strip() or None) if photo_unique_id else None
+        photo_sha256 = (str(photo_sha256).strip().lower() or None) if photo_sha256 else None
         now = self.store.now()
         tid = self.tenant_id
 
         async def work(conn: aiosqlite.Connection) -> int:
             async with conn.execute(
                 "INSERT INTO payment_receipts (tenant_id, requested_by, plan_id, amount_toman, "
-                "photo_file_id, photo_unique_id, submitted_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                "photo_file_id, photo_unique_id, photo_sha256, submitted_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
                 (tid, int(requested_by), int(plan_id), int(amount_toman), photo_file_id,
-                 photo_unique_id, now)) as cur:
+                 photo_unique_id, photo_sha256, now)) as cur:
                 receipt_id = (await cur.fetchone())["id"]
             await self._audit(conn, f"user:{requested_by}", "receipt.submit", str(receipt_id),
                               f"plan={plan_id} amount={amount_toman}")
@@ -1686,6 +1815,42 @@ class TenantFiles:
                 changed = cur.rowcount == 1
             if changed:
                 await self._audit(conn, actor, "link.revoke", str(link_id))
+            return changed
+        return bool(await self.store._tx(work))
+
+    async def hold_file(self, file_id: int, *, actor: str) -> bool:
+        """Puts ONE file on hold: every link to it (single or bundle) resolves to "held" until
+        release_file(). Used by the auto-hold after enough distinct public reports (web.py::report).
+
+        Replaces the unreleased 1.6.1 revoke_links_for_file(), which revoked the links for good -- a single
+        abusive reporter could permanently break every shared link of any file (finding F-02).
+        A hold changes nothing on the links themselves, so releasing it restores them all exactly
+        as they were. Returns True only if this call changed the file (False: already held/deleted).
+        """
+        now = self.store.now()
+        tid = self.tenant_id
+
+        async def work(conn: aiosqlite.Connection) -> bool:
+            async with conn.execute(
+                "UPDATE files SET held_at = ? WHERE id = ? AND tenant_id = ? AND held_at IS NULL "
+                "AND deleted_at IS NULL", (now, int(file_id), tid)) as cur:
+                changed = cur.rowcount == 1
+            if changed:
+                await self._audit(conn, actor, "file.hold", str(file_id), "after public reports")
+            return changed
+        return bool(await self.store._tx(work))
+
+    async def release_file(self, file_id: int, *, actor: str) -> bool:
+        """Lifts a hold set by hold_file(); the file's links work again. True if it was held."""
+        tid = self.tenant_id
+
+        async def work(conn: aiosqlite.Connection) -> bool:
+            async with conn.execute(
+                "UPDATE files SET held_at = NULL WHERE id = ? AND tenant_id = ? AND held_at IS NOT NULL",
+                (int(file_id), tid)) as cur:
+                changed = cur.rowcount == 1
+            if changed:
+                await self._audit(conn, actor, "file.release", str(file_id))
             return changed
         return bool(await self.store._tx(work))
 

@@ -51,8 +51,8 @@ def press(user_id: int, data: str) -> Update:
                     "from": {"id": OWNER, "is_bot": True, "first_name": "bot"}, "text": "file"}}})
 
 
-async def harness(tmp: Path, policy: str = "owner") -> tuple[Any, Dispatcher, Bot, list[str], Any]:
-    svc = await make_service(tmp)
+async def harness(tmp: Path, policy: str = "owner", **config: Any) -> tuple[Any, Dispatcher, Bot, list[str], Any]:
+    svc = await make_service(tmp, **config)
     await svc.for_tenant(101).update_settings("t", upload_policy=policy)
     seen: list[str] = []
     fallback = Router(name="existing")
@@ -100,13 +100,35 @@ async def test_panel_command_only_for_owner(tmp_path: Path) -> None:
     assert seen == ["/panel"]
     await dp.feed_update(bot, update(OWNER, text="/panel"))
     sent = [payload.get("text", "") for name, payload in session.calls if name == "SendMessage"]
-    assert any("/panel/login?t=" in text for text in sent)
+    # The token now travels in the URL fragment (never sent to the server), not the query
+    # string -- see zikomedia/service.py::login_link and the S8 fix in zikomedia/web.py::login.
+    assert any("/panel/login#t=" in text for text in sent)
     await svc.store.close()
+
+
+async def test_paysupport_reflects_the_manual_payment_kill_switch(tmp_path: Path) -> None:
+    """Regression for S4: manual card-to-card payment is a kill switch, OFF by default
+    (ZM_ENABLE_MANUAL_PAYMENT / FilesConfig.manual_payment_enabled), because Telegram's Bot
+    Developer Terms of Service require Stars for digital goods, not a direct bank transfer.
+    /paysupport must say so truthfully in both states, never claim manual payment is active
+    when the switch is off."""
+    svc, dp, bot, _seen, session = await harness(tmp_path)  # switch OFF, no card configured
+    await dp.feed_update(bot, update(OWNER, text="/paysupport"))
+    off_text = [payload.get("text", "") for name, payload in session.calls if name == "SendMessage"][-1]
+    assert "دستی" not in off_text and "کارت‌به‌کارت" not in off_text
+    await svc.store.close()
+
+    svc2, dp2, bot2, _seen2, session2 = await harness(
+        tmp_path, manual_payment_enabled=True, card_number="6037-0000-0000-0000")
+    await dp2.feed_update(bot2, update(OWNER, text="/paysupport"))
+    on_text = [payload.get("text", "") for name, payload in session2.calls if name == "SendMessage"][-1]
+    assert "دستی" in on_text and "کارت‌به‌کارت" in on_text
+    await svc2.store.close()
 
 
 async def test_upload_shows_no_web_link_when_platform_is_telegram_only(tmp_path: Path) -> None:
     svc, dp, bot, _seen, session = await harness(tmp_path)
-    svc.store.defaults["max_file_mb"] = 0  # ZM_MAX_MB=0: Telegram-only for every bot
+    svc.store.set_platform_defaults(max_file_mb=0)  # ZM_MAX_MB=0: Telegram-only for every bot
     await dp.feed_update(bot, update(OWNER, document=True))
     sent = [payload.get("text", "") for name, payload in session.calls if name == "SendMessage"]
     assert any("فایل ذخیره شد" in text for text in sent)  # the upload itself still succeeded
@@ -121,7 +143,7 @@ async def test_regenerating_a_link_also_respects_telegram_only_mode(tmp_path: Pa
     svc, dp, bot, _seen, session = await harness(tmp_path)
     record = await store_blob(svc, 101, b"x" * 100, name="old.pdf", unique="OLD")
     assert record.web_downloadable
-    svc.store.defaults["max_file_mb"] = 0  # admin now switches the platform to Telegram-only
+    svc.store.set_platform_defaults(max_file_mb=0)  # admin now switches the platform to Telegram-only
     await dp.feed_update(bot, press(OWNER, FilesCB(action="new", file_id=record.id).pack()))
     sent = [payload.get("text", "") for name, payload in session.calls if name == "SendMessage"]
     assert any("لینک جدید" in text for text in sent)

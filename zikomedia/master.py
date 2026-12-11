@@ -1,10 +1,12 @@
 """Master bot: menu, connecting a child bot step by step, managing one's own bots."""
 from __future__ import annotations
 
+import hashlib
 import html
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -277,7 +279,7 @@ def create_master_router(
         else:
             lines.append("شما اکنون پلن پولی فعالی ندارید؛ تنظیمات پیشفرض پلتفرم اعمال میشود.")
         lines.append("")
-        if not service.config.card_number:
+        if not service.config.manual_payment_configured:
             lines.append("⚠️ مدیر پلتفرم هنوز روش پرداخت کارتبهکارت را تنظیم نکرده است.")
             rows = [[btn("↩️ بازگشت", "card", record.bot_id)]]
             return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
@@ -404,7 +406,7 @@ def create_master_router(
                 await ack(callback, "این پلن دیگر در دسترس نیست.", alert=True)
                 await show(callback, *(await plan_menu(service, record)))
                 return
-            if not service.config.card_number:
+            if not service.config.manual_payment_configured:
                 await ack(callback, "روش پرداخت هنوز تنظیم نشده است.", alert=True)
                 return
             await state.set_state(ReceiptUpload.photo)
@@ -448,7 +450,7 @@ def create_master_router(
         await show(callback, i18n.t("master.welcome", lang), menu(user_id, lang))
 
     @router.message(ReceiptUpload.photo, F.photo)
-    async def receive_receipt(message: Message, state: FSMContext) -> None:
+    async def receive_receipt(message: Message, state: FSMContext, bot: Bot) -> None:
         data = await state.get_data()
         user_id = message.from_user.id if message.from_user else 0
         record = await owned(user_id, int(data.get("bot_id", 0)))
@@ -466,10 +468,27 @@ def create_master_router(
         if photo is None:
             await message.answer("لطفاً عکس رسید را بفرستید یا /cancel.")
             return
+        # Finding #6 (1.6.0 review): file_unique_id alone only catches a re-send of the exact
+        # same Telegram message/file -- it changes if the same image is re-uploaded fresh or a
+        # new screenshot of it is taken. Downloading the actual bytes to hash them (SHA-256,
+        # migration 12) catches that case too. Best-effort and never blocks submission: any
+        # failure here (download error, outsized photo) just leaves photo_sha256 as None, same
+        # as an old receipt that predates this column.
+        photo_sha256: str | None = None
+        if not photo.file_size or photo.file_size <= 20 * 1024 * 1024:
+            try:
+                buf = BytesIO()
+                info = await bot.get_file(photo.file_id)
+                if info.file_path:
+                    await bot.download_file(info.file_path, destination=buf)
+                    photo_sha256 = hashlib.sha256(buf.getvalue()).hexdigest()
+            except Exception:
+                logger.info("Receipt photo hash failed; continuing without it", exc_info=True)
         try:
             new_receipt = await service.for_tenant(record.bot_id).submit_receipt(
                 requested_by=user_id, plan_id=plan.id, amount_toman=plan.price_toman,
-                photo_file_id=photo.file_id, photo_unique_id=photo.file_unique_id)
+                photo_file_id=photo.file_id, photo_unique_id=photo.file_unique_id,
+                photo_sha256=photo_sha256)
         except (NotFound, ValueError) as exc:
             await message.answer(f"❌ ثبت رسید ناموفق بود: {html.escape(str(exc))}")
             return
@@ -478,8 +497,8 @@ def create_master_router(
         # Same photo already used elsewhere (any tenant, any status): flagged to the admin, never
         # blocked here -- a legitimate resubmission (e.g. after an earlier rejection) must still
         # go through normally; only the reviewer gets to decide.
-        duplicates = await service.store.find_receipts_by_photo(photo.file_unique_id,
-                                                                 exclude_id=new_receipt.id)
+        duplicates = await service.store.find_receipts_by_photo(
+            photo.file_unique_id, photo_sha256=photo_sha256, exclude_id=new_receipt.id)
         hook = service.hooks.notify_admins
         if hook is not None:
             try:

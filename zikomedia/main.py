@@ -57,6 +57,13 @@ async def run() -> None:
             BotCommand(command="start", description="منوی اصلی"),
             BotCommand(command="connect_bot", description="اتصال ربات فایل"),
             BotCommand(command="cancel", description="لغو"),
+            # Telegram's Bot Developer Terms of Service require these to be reachable by any
+            # user of this bot, not just admins (see zikomedia/bot.py's legal commands, mounted
+            # here too via controller.create_router(tenant_id=0, ...) in this file).
+            BotCommand(command="privacy", description="حریم خصوصی"),
+            BotCommand(command="terms", description="شرایط استفاده"),
+            BotCommand(command="paysupport", description="پشتیبانی پرداخت"),
+            BotCommand(command="delete_my_data", description="حذف داده‌های من"),
         ])
         for admin_id in settings.admin_ids:
             try:
@@ -66,6 +73,10 @@ async def run() -> None:
                     BotCommand(command="files", description="فایلها و لینکها"),
                     BotCommand(command="panel", description="پنل وب"),
                     BotCommand(command="connect_bot", description="اتصال ربات فایل"),
+                    BotCommand(command="privacy", description="حریم خصوصی"),
+                    BotCommand(command="terms", description="شرایط استفاده"),
+                    BotCommand(command="paysupport", description="پشتیبانی پرداخت"),
+                    BotCommand(command="delete_my_data", description="حذف داده‌های من"),
                 ], scope=BotCommandScopeChat(chat_id=admin_id))
             except Exception as exc:  # the admin has not started the bot yet
                 logger.info("Admin command menu not set admin_id=%s error=%s", admin_id, type(exc).__name__)

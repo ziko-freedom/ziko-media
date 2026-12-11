@@ -585,6 +585,7 @@ def create_setup_router(controller: Any) -> Router:
             plan = await service.store.get_plan(receipt.plan_id)
             await ack(callback)
             duplicates = await service.store.find_receipts_by_photo(receipt.photo_unique_id,
+                                                                     photo_sha256=receipt.photo_sha256,
                                                                      exclude_id=receipt.id)
             dup_line = ""
             if duplicates:

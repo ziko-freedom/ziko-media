@@ -12,7 +12,7 @@ import pytest
 
 pytest.importorskip("aiosqlite")
 
-from files_helpers import Clock, make_service  # noqa: E402
+from files_helpers import Clock, make_service, store_blob  # noqa: E402
 
 
 async def _insert_audit_rows(svc, count: int, *, days_old: int) -> None:
@@ -76,4 +76,29 @@ async def test_prune_stops_once_nothing_more_is_due(tmp_path: Path) -> None:
     async with conn.execute("SELECT COUNT(*) FROM audit") as cur:
         remaining = (await cur.fetchone())[0]
     assert remaining == 0
+    await svc.store.close()
+
+
+async def test_prune_removes_old_resolved_reports_but_keeps_pending_ones(tmp_path: Path) -> None:
+    """Regression for finding #5 of the 1.6.0 review: content_reports was never cleaned up at
+    all. A still-PENDING report must survive regardless of age -- only resolved/dismissed ones
+    are retention-pruned."""
+    clock = Clock()
+    svc = await make_service(tmp_path, clock)
+    tenant = svc.for_tenant(101)
+    old_file = await store_blob(svc, 101, b"x", name="old.bin")
+    link, _token = await tenant.create_link(old_file.id, created_by=7)
+    old_report = await svc.store.file_report(tenant_id=101, file_id=old_file.id, link_id=link.id, reason="spam")
+    await svc.store.resolve_report(old_report.id, resolved_by=1)  # resolved, then it ages out
+
+    clock.now += timedelta(days=400)
+    pending_file = await store_blob(svc, 101, b"y", name="pending.bin")
+    plink, _t2 = await tenant.create_link(pending_file.id, created_by=7)
+    pending_report = await svc.store.file_report(tenant_id=101, file_id=pending_file.id, link_id=plink.id,
+                                                 reason="malware")  # fresh and still pending
+
+    await svc.store.prune(report_days=365)
+    assert await svc.store.get_report(old_report.id) is None
+    survivor = await svc.store.get_report(pending_report.id)
+    assert survivor is not None and survivor.status == "pending"
     await svc.store.close()

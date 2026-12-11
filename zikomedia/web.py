@@ -27,6 +27,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from aiohttp import web
 
 from zikomedia import __version__
+from zikomedia.i18n import DEFAULT_LANGUAGE, privacy_text, t
 from zikomedia.numbers import is_uint, parse_uint
 from zikomedia.ratelimit import Concurrency, SlidingWindow
 from zikomedia.store import KINDS, FileRecord, NotFound, Session, iso, verify_password
@@ -41,11 +42,16 @@ RESUME_SECONDS = 6 * 3600
 BUNDLE_GRANT_SECONDS = 3600  # once one item of a bundle is charged, how long the rest ride free
 PAGE_SIZE = 50
 _PASSWORD_CONCURRENCY = 2  # concurrent scrypt verifications allowed system-wide
+# Content-report thresholds (finding #5 of the 1.6.0 review): past this many PENDING reports on
+# one file, its links are auto-revoked pending review; past this many pending reports in total
+# for one tenant, the owner stops being notified again (admins still are -- see report() below).
+REPORT_AUTO_HIDE_THRESHOLD = 3
+REPORT_OWNER_NOTIFY_CAP = 30
 _RANGE = re.compile(r"^bytes=(\d*)-(\d*)$")
 AUTODELETE = ((0, "خاموش"), (30, "۳۰ ثانیه"), (60, "۱ دقیقه"), (300, "۵ دقیقه"), (1800, "۳۰ دقیقه"),
               (3600, "۱ ساعت"))
 _STATE_HTTP = {"not_found": 404, "revoked": 410, "deleted": 410, "expired": 410, "exhausted": 410,
-               "suspended": 403, "missing": 410}
+               "suspended": 403, "missing": 410, "held": 403}
 _STATE_TEXT = {
     "not_found": ("لینک پیدا نشد", "This link does not exist."),
     "revoked": ("این لینک باطل شده است", "This link was revoked."),
@@ -54,9 +60,12 @@ _STATE_TEXT = {
     "exhausted": ("سقف دانلود این لینک پر شده است", "The download limit of this link was reached."),
     "suspended": ("این سرویس موقتاً غیرفعال است", "This service is temporarily unavailable."),
     "missing": ("فایل در دسترس نیست", "The file is not available."),
+    "held": ("این فایل موقتاً در حال بررسی است", "This file is temporarily unavailable while it is reviewed."),
 }
-CSP = ("default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; "
-       "frame-ancestors 'none'; base-uri 'none'")
+# script-src 'self' (1.6.1, finding F-01): the only script is /static/app.js below -- no inline
+# <script> and no inline event handlers (onclick=...) anywhere, both stay blocked by this policy.
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+       "form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 
 CSS = """
 :root{--bg:#0f1220;--panel:#171b2e;--panel2:#1e2340;--line:#2a3058;--text:#e8eaf6;--muted:#9aa0c3;
@@ -92,6 +101,39 @@ code{background:var(--panel2);padding:2px 6px;border-radius:6px;direction:ltr;un
 """
 # meter widths use classes w0..w100 (inline styles are blocked by the CSP)
 CSS += "".join(f".w{i}{{width:{i}%}}" for i in range(0, 101))
+CSS += "[hidden]{display:none!important}"
+
+# The single script of the whole site, served from /static/app.js so the strict CSP above can
+# allow it with script-src 'self' (an inline <script> or onclick=... is refused by browsers).
+#  1. Panel login: the one-time token arrives in the URL fragment (#t=..., never sent to the
+#     server or written to access logs); copy it into the login form, then drop it from history.
+#  2. Confirmation prompts: any <form data-confirm="..."> asks before submitting.
+JS = """(function () {
+  'use strict';
+  function ready(fn) {
+    if (document.readyState !== 'loading') { fn(); } else { document.addEventListener('DOMContentLoaded', fn); }
+  }
+  ready(function () {
+    var form = document.getElementById('loginform');
+    if (!form) { return; }
+    var params = new URLSearchParams(location.hash.replace(/^#/, ''));
+    var t = params.get('t') || '';
+    if (t) {
+      document.getElementById('loginform-t').value = t;
+      history.replaceState(null, '', location.pathname);
+      form.hidden = false;
+    } else {
+      var missing = document.getElementById('loginform-missing');
+      if (missing) { missing.hidden = false; }
+    }
+  });
+  document.addEventListener('submit', function (ev) {
+    var message = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-confirm');
+    if (message && !window.confirm(message)) { ev.preventDefault(); }
+  }, true);
+})();
+"""
+SCRIPT_TAG = "<script src='/static/app.js' defer></script>"
 
 NAV = [("overview", "", "📊 داشبورد"), ("files", "files", "🗂 فایل‌ها"), ("links", "links", "🔗 لینک‌ها"),
        ("users", "users", "👥 کاربران"), ("bots", "bots", "🤖 ربات‌های زیرمجموعه"),
@@ -240,7 +282,7 @@ class FilesWeb:
         doc = (f"<!doctype html><html lang=fa dir=rtl><head><meta charset=utf-8>"
                f"<meta name=viewport content='width=device-width,initial-scale=1'>"
                f"<meta name=robots content='noindex,nofollow'><title>{e(title)}</title>"
-               f"<link rel=stylesheet href='/static/app.css'></head><body><div class=center>"
+               f"<link rel=stylesheet href='/static/app.css'>{SCRIPT_TAG}</head><body><div class=center>"
                f"<div class=logo>ZIKO Media</div>{body}</div></body></html>")
         return web.Response(text=doc, status=status, content_type="text/html")
 
@@ -284,11 +326,16 @@ class FilesWeb:
             report_link = f"<p class=muted><a href='/d/{e(token)}/report' rel=nofollow>🚩 گزارش این فایل</a></p>"
             return self.public_page(title, f"<div class=box>{brand}<h1>📄 {e(title)}</h1><table>{table}</table>"
                                            f"<p class=muted>{e(reason)}</p>"
-                                           f"{tg_button or '<p class=bad>ربات در دسترس نیست.</p>'}</div>{report_link}")
+                                           f"{tg_button or '<p class=bad>ربات در دسترس نیست.</p>'}"
+                                           # The report link belongs INSIDE the box -- it sat after
+                                           # </div> before, so it rendered outside the card (minor
+                                           # visual finding from the 1.6.0 review).
+                                           f"{report_link}</div>")
         error = "<p class=bad>رمز نادرست است.</p>" if request.query.get("e") == "1" else ""
         granted = not view.password_hash or self.grant_ok(link.id, request.cookies.get(COOKIE_GRANT, ""))
         if not granted:
-            action = (f"<form method=post>{error}<div class=field><label>رمز فایل</label>"
+            action = (f"<form method=post><input type=hidden name=csrf value={e(self.public_csrf_token(token))}>"
+                      f"{error}<div class=field><label>رمز فایل</label>"
                       "<input type=password name=password required maxlength=128 autocomplete=off></div>"
                       "<button class=dl type=submit>⬇️ دانلود</button></form>")
         elif len(items) == 1:
@@ -304,7 +351,9 @@ class FilesWeb:
         alt = f"<p></p>{tg_button}" if tg_button and granted else ""
         report_link = f"<p class=muted><a href='/d/{e(token)}/report' rel=nofollow>🚩 گزارش این فایل</a></p>"
         return self.public_page(title, f"<div class=box>{brand}<h1>📄 {e(title)}</h1>"
-                                       f"<table>{table}</table><p></p>{action}{alt}</div>{report_link}")
+                                       f"<table>{table}</table><p></p>{action}{alt}"
+                                       # Same box-containment fix as the telegram_only branch above.
+                                       f"{report_link}</div>")
 
     async def password(self, request: web.Request) -> web.StreamResponse:
         self.check_origin(request)
@@ -322,6 +371,7 @@ class FilesWeb:
         if not self.password_ip_limiter.allow(client):
             raise web.HTTPTooManyRequests(text="Too many attempts; try again in 10 minutes")
         form = await request.post()
+        self.check_public_csrf(request, token, form)
         given = str(form.get("password", ""))[:128]
         ok = False
         if given:
@@ -356,19 +406,23 @@ class FilesWeb:
         token = request.match_info["token"]
         if not TOKEN_RE.fullmatch(token):
             return self.state_page("not_found")
-        view = await self.store.resolve_link(token)
-        if view.state != "ok" or view.file is None:
-            return self.state_page(view.state)
-        sent = request.query.get("sent") == "1"
-        if sent:
+        if request.query.get("sent") == "1":
+            # Shown right after a successful submission (see report() below) -- deliberately NOT
+            # re-checking the link's current state first: once a report crosses the auto-hide
+            # threshold, submitting THIS report may have just revoked this very link, and the
+            # reporter must still see "thank you", not a confusing "this link was revoked" page.
             body = ("<div class=box><h1>🚩 گزارش ثبت شد</h1>"
                    "<p class=muted>از گزارش شما سپاسگزاریم؛ مدیر این ربات بررسی می‌کند.</p>"
                    f"<p></p><a class=ghost href='/d/{e(token)}'>↩️ بازگشت به فایل</a></div>")
             return self.public_page("گزارش ثبت شد", body)
+        view = await self.store.resolve_link(token)
+        if view.state != "ok" or view.file is None:
+            return self.state_page(view.state)
         options = "".join(f"<option value={value}>{e(label)}</option>" for value, label in self.REPORT_REASONS)
         body = (f"<div class=box><h1>🚩 گزارش این فایل</h1>"
                f"<p class=muted>{e(view.file.name)}</p>"
-               f"<form method=post><div class=field><label>دلیل گزارش</label>"
+               f"<form method=post><input type=hidden name=csrf value={e(self.public_csrf_token(token))}>"
+               f"<div class=field><label>دلیل گزارش</label>"
                f"<select name=reason required>{options}</select></div>"
                "<div class=field><label>توضیح (اختیاری)</label>"
                "<textarea name=detail maxlength=500 rows=3></textarea></div>"
@@ -390,6 +444,7 @@ class FilesWeb:
         if not self.report_ip_limiter.allow(client):
             raise web.HTTPTooManyRequests(text="Too many reports; try again later")
         form = await request.post()
+        self.check_public_csrf(request, token, form)
         reason = str(form.get("reason", "")).strip()
         if reason not in dict(self.REPORT_REASONS):
             raise web.HTTPSeeOther(f"/d/{token}/report")
@@ -397,15 +452,45 @@ class FilesWeb:
         await self.store.file_report(
             tenant_id=view.file.tenant_id, file_id=view.file.id, link_id=view.link.id,
             reason=reason, detail=detail, reporter_client=self.client_tag(request))
-        hook = self.svc.hooks.notify_tenant
-        if hook is not None:
+        reason_label = dict(self.REPORT_REASONS).get(reason, reason)
+        # Counts DISTINCT reporters (finding F-02): one client re-posting the form -- the per-link
+        # limit still allows several -- must not be able to take a file offline alone.
+        reporters = await self.store.count_pending_reporters(tenant_id=view.file.tenant_id,
+                                                             file_id=view.file.id)
+        auto_hidden = False
+        if reporters >= REPORT_AUTO_HIDE_THRESHOLD:
+            # Put the file ON HOLD while a human reviews it: fully reversible from /panel/reports
+            # ("release" or dismissing the reports) and leaves every link untouched, unlike the
+            # old revoke. A no-op (False) once already held.
+            auto_hidden = await self.svc.for_tenant(view.file.tenant_id).hold_file(
+                view.file.id, actor="system:auto_hold")
+        hide_note = (f" این فایل پس از گزارش {reporters} نفر به‌طور موقت از دسترس خارج شد"
+                    " (از پنل قابل بازگردانی است)." if auto_hidden else "")
+        owner_hook = self.svc.hooks.notify_tenant
+        if owner_hook is not None:
+            pending_for_owner = await self.store.count_pending_reports(tenant_id=view.file.tenant_id)
+            # Caps how many Telegram messages one bot owner can be bombarded with: past the cap,
+            # reports still get recorded (above) and admins are still told (below), but the owner
+            # themself stops getting a new message per report.
+            if pending_for_owner <= REPORT_OWNER_NOTIFY_CAP:
+                try:
+                    await owner_hook(view.file.tenant_id,
+                                     f"🚩 گزارش جدید روی فایل «{view.file.name}»: {reason_label}."
+                                     f"{hide_note} از پنل وب (/panel/reports) بررسی کنید.")
+                except Exception:
+                    logger.info("Owner report notification failed tenant_id=%s", view.file.tenant_id,
+                               exc_info=True)
+        admin_hook = self.svc.hooks.notify_admins
+        if admin_hook is not None:
             try:
-                reason_label = dict(self.REPORT_REASONS).get(reason, reason)
-                await hook(view.file.tenant_id,
-                          f"🚩 گزارش جدید روی فایل «{view.file.name}»: {reason_label}. "
-                          "از پنل وب (/panel/reports) بررسی کنید.")
+                # Unlike the owner, the platform admin is always told -- a bad-faith owner must
+                # not be able to simply ignore reports against their own bot (finding #5: "only
+                # the bot owner is notified; the platform admin gets nothing, and a malicious
+                # owner can ignore the report").
+                await admin_hook(f"🚩 گزارش جدید (ربات #{view.file.tenant_id}) روی فایل "
+                                 f"«{view.file.name}»: {reason_label}.{hide_note} از /panel/reports بررسی کنید.")
             except Exception:
-                logger.info("Report notification failed tenant_id=%s", view.file.tenant_id, exc_info=True)
+                logger.info("Admin report notification failed tenant_id=%s", view.file.tenant_id, exc_info=True)
         raise web.HTTPSeeOther(f"/d/{token}/report?sent=1")
 
     async def raw(self, request: web.Request) -> web.StreamResponse:
@@ -523,12 +608,33 @@ class FilesWeb:
         return web.Response(text=CSS, content_type="text/css",
                             headers={"Cache-Control": "public, max-age=3600"})
 
+    async def js(self, _request: web.Request) -> web.Response:
+        return web.Response(text=JS, content_type="text/javascript",
+                            headers={"Cache-Control": "public, max-age=3600"})
+
     async def panel_root(self, _request: web.Request) -> web.Response:
         raise web.HTTPSeeOther("/panel/")
 
     async def health(self, _request: web.Request) -> web.Response:
         # Identifies this server, so the setup panel can tell it apart from another proxy target.
         return web.Response(text="ziko-media ok")
+
+    def _legal_page(self, key: str) -> web.Response:
+        """Renders a legal text (bot.py also sends the same ``key`` to Telegram users via /privacy
+        or /terms) as a shareable web page -- added so a link to it can be given out, not just the
+        in-chat command (the 1.6.0 review found no web page existed for either)."""
+        text = (privacy_text(DEFAULT_LANGUAGE, encrypted=self.svc.config.encrypt_blobs)
+                if key == "legal.privacy" else t(key, DEFAULT_LANGUAGE))
+        title, _, rest = text.partition("</b>")
+        title = re.sub(r"^[^<]*<b>", "", title).strip()
+        paragraphs = "".join(f"<p>{e(p).replace(chr(10), '<br>')}</p>" for p in rest.strip().split("\n\n"))
+        return self.public_page(title, f"<div class=box><h1>{e(title)}</h1>{paragraphs}</div>")
+
+    async def privacy_page(self, _request: web.Request) -> web.Response:
+        return self._legal_page("legal.privacy")
+
+    async def terms_page(self, _request: web.Request) -> web.Response:
+        return self._legal_page("legal.terms")
 
     async def health_json(self, _request: web.Request) -> web.Response:
         """Machine-readable health, with no session/CSRF required: an external uptime monitor
@@ -570,18 +676,40 @@ class FilesWeb:
         An automated fetch of this GET URL (a Telegram link-preview bot, a proxy access-log
         replay, antivirus link scanning) only renders this page; only the POST below, submitted
         by an actual browser, consumes the one-time token and creates a session.
+
+        The token now arrives in the URL FRAGMENT (``#t=...``, see service.py::issue_login_url), not
+        the query string, so it is never sent to this server on the GET and cannot show up in an
+        access log, a proxy log, or a Referer header. That means this handler can no longer
+        peek/validate the token server-side on first load -- /static/app.js (the ``JS`` constant,
+        allowed by the CSP's script-src 'self'; an inline <script> would be blocked) reads
+        ``location.hash`` and fills the hidden POST field instead; the real check still happens
+        only in login_confirm() below, exactly as before. A legacy ``?t=...`` link already
+        delivered before this change still works via the fallback path.
         """
         if not self.login_limiter.allow(self.client(request)):
             raise web.HTTPTooManyRequests(text="Too many login attempts")
-        token = request.query.get("t", "")
-        if not TOKEN_RE.fullmatch(token) or not await self.store.peek_login_token(token):
-            return self._invalid_login_page()
-        return self.public_page("ورود به پنل", f"""<div class=box><h1>ورود به پنل مدیریت</h1>
+        legacy_token = request.query.get("t", "")
+        if legacy_token:
+            if not TOKEN_RE.fullmatch(legacy_token) or not await self.store.peek_login_token(legacy_token):
+                return self._invalid_login_page()
+            return self.public_page("ورود به پنل", f"""<div class=box><h1>ورود به پنل مدیریت</h1>
+                <p class=muted>برای ورود، همین دکمه را بزنید.</p>
+                <form method=post action='/panel/login'>
+                    <input type=hidden name=t value='{e(legacy_token)}'>
+                    <button class=dl type=submit>ورود</button>
+                </form></div>""")
+        # No inline script here (blocked by the CSP, finding F-01): /static/app.js (loaded by
+        # public_page) copies the fragment token into the form and un-hides it. The form starts
+        # hidden so a missing/garbled fragment shows the "incomplete link" message instead.
+        return self.public_page("ورود به پنل", """<div class=box><h1>ورود به پنل مدیریت</h1>
             <p class=muted>برای ورود، همین دکمه را بزنید.</p>
-            <form method=post action='/panel/login'>
-                <input type=hidden name=t value='{e(token)}'>
+            <form method=post action='/panel/login' id=loginform hidden>
+                <input type=hidden name=t id=loginform-t value=''>
                 <button class=dl type=submit>ورود</button>
-            </form></div>""")
+            </form>
+            <p class=bad id=loginform-missing hidden>لینک ناقص است؛ دوباره از ربات /panel را بفرستید.</p>
+            <noscript><p class=bad>برای ورود به پنل، جاوااسکریپت مرورگر را روشن کنید.</p></noscript>
+        </div>""")
 
     async def login_confirm(self, request: web.Request) -> web.StreamResponse:
         if not self.login_limiter.allow(self.client(request)):
@@ -623,6 +751,23 @@ class FilesWeb:
             got = urlsplit(origin)
             if (got.scheme, got.netloc) != (expected.scheme, expected.netloc):
                 raise web.HTTPForbidden(text="cross-origin request refused")
+
+    def public_csrf_token(self, link_token: str) -> str:
+        """Session-less anti-CSRF token for the two public forms (/d/<token>, /d/<token>/report).
+
+        check_origin() alone still lets a request through when the browser sends no Origin
+        header (or "null", e.g. a request from a sandboxed iframe or some privacy-hardened
+        browser setups) -- that gap is exactly as forgeable as a panel form with no CSRF token,
+        so these session-less forms get one too, bound to the one link token they belong to
+        (not to a session, since a public visitor has none).
+        """
+        return hmac.new(self.svc.config.secret_key, f"public-csrf:{link_token}".encode(),
+                        hashlib.sha256).hexdigest()[:32]
+
+    def check_public_csrf(self, request: web.Request, link_token: str, data: Any) -> None:
+        expected = self.public_csrf_token(link_token)
+        if not hmac.compare_digest(str(data.get("csrf", "")), expected):
+            raise web.HTTPForbidden(text="invalid CSRF token")
 
     async def form(self, request: web.Request, session: Session) -> Any:
         """POST body after CSRF and same-origin checks."""
@@ -676,7 +821,7 @@ class FilesWeb:
         doc = (f"<!doctype html><html lang=fa dir=rtl><head><meta charset=utf-8>"
                f"<meta name=viewport content='width=device-width,initial-scale=1'>"
                f"<meta name=robots content='noindex,nofollow'><title>{e(title)} · ZIKO Media</title>"
-               f"<link rel=stylesheet href='/static/app.css'></head><body><div class=wrap>"
+               f"<link rel=stylesheet href='/static/app.css'>{SCRIPT_TAG}</head><body><div class=wrap>"
                f"<nav class=side><div class=logo>ZIKO Media</div>{links}"
                f"<form method=post action='/panel/logout'><input type=hidden name=csrf value='{e(session.csrf)}'>"
                f"<button class=ghost type=submit>خروج</button></form>"
@@ -888,28 +1033,54 @@ class FilesWeb:
     async def reports_page(self, request: web.Request) -> web.Response:
         session = await self.session(request)
         tenant = self.tenant_of(session, request.query.get("tenant"))
-        reports = await self.store.list_pending_reports(tenant_id=None if session.is_master else tenant)
+        scope = None if session.is_master else tenant
+        offset = parse_uint(request.query.get("offset", ""), 0)
+        total = await self.store.count_pending_reports(tenant_id=scope)
+        reports = await self.store.list_pending_reports(tenant_id=scope, limit=PAGE_SIZE, offset=offset)
         reason_labels = dict(self.REPORT_REASONS)
         rows = ""
         for r in reports:
-            # include_deleted=True: a reported file may already have been removed by the time an
-            # admin reviews the report, but the report must still show which file it was about.
-            file_record = await self.svc.for_tenant(r.tenant_id).get_file(r.file_id, include_deleted=True)
-            name = e(file_record.name) if file_record is not None else f"فایل #{r.file_id}"
+            # r.file_name comes from list_pending_reports()'s own join -- no more one get_file()
+            # call per row (N+1, fixed in 1.6.1). A file already hard-removed would show as the
+            # fallback "فایل #id"; a soft-deleted one (the normal case) still has its name.
+            name = e(r.file_name) if r.file_name else f"فایل #{r.file_id}"
+            if r.file_held:
+                name += " <span class='pill warn'>⏸ در انتظار بررسی</span>"
             detail = f"<br><span class=muted>{e(r.detail)}</span>" if r.detail else ""
+            release = ("<form method=post action='/panel/reports/resolve' class=inline>"
+                       f"{self.csrf(session)}<input type=hidden name=tenant value={tenant}>"
+                       f"<input type=hidden name=report value={r.id}><input type=hidden name=action value=release>"
+                       "<button class=ghost type=submit>▶️ بازگرداندن فایل</button></form>") if r.file_held else ""
             rows += (f"<tr><td>{short_time(r.reported_at)}</td>"
                      f"<td><a href='/panel/files/{r.file_id}?tenant={r.tenant_id}'>{name}</a></td>"
                      f"<td>{e(reason_labels.get(r.reason, r.reason))}{detail}</td>"
                      f"<td><form method=post action='/panel/reports/resolve' class=inline>{self.csrf(session)}"
                      f"<input type=hidden name=tenant value={tenant}><input type=hidden name=report value={r.id}>"
                      "<input type=hidden name=action value=resolve>"
-                     "<button class=ghost type=submit>بررسی شد</button></form>"
+                     f"<button class=ghost type=submit>بررسی شد</button></form>{release}"
                      f"<form method=post action='/panel/reports/resolve' class=inline>{self.csrf(session)}"
                      f"<input type=hidden name=tenant value={tenant}><input type=hidden name=report value={r.id}>"
                      "<input type=hidden name=action value=dismiss>"
-                     "<button class=ghost type=submit>رد گزارش</button></form></td></tr>")
+                     "<button class=ghost type=submit>رد گزارش</button></form>"
+                     f"<form method=post action='/panel/reports/resolve' class=inline>{self.csrf(session)}"
+                     f"<input type=hidden name=tenant value={tenant}><input type=hidden name=report value={r.id}>"
+                     "<input type=hidden name=action value=disable_link>"
+                     "<button class=ghost type=submit>🔒 غیرفعال‌کردن لینک</button></form>"
+                     # data-confirm is handled by /static/app.js; an inline onclick= would be
+                     # silently blocked by the CSP (finding F-10) and delete with no prompt.
+                     "<form method=post action='/panel/reports/resolve' class=inline "
+                     f"data-confirm='این فایل حذف شود؟'>{self.csrf(session)}"
+                     f"<input type=hidden name=tenant value={tenant}><input type=hidden name=report value={r.id}>"
+                     "<input type=hidden name=action value=delete_file>"
+                     "<button class=danger type=submit>🗑 حذف فایل</button></form></td></tr>")
         body = ("<div class=box><table><tr><th>تاریخ</th><th>فایل</th><th>دلیل</th><th></th></tr>"
                 f"{rows or '<tr><td colspan=4 class=muted>گزارشی در انتظار نیست.</td></tr>'}</table></div>")
+        nav = ""
+        if offset > 0:
+            nav += f"<a href='?{e(urlencode({'tenant': tenant, 'offset': max(0, offset - PAGE_SIZE)}))}'>« قبلی</a> "
+        if offset + PAGE_SIZE < total:
+            nav += f"<a href='?{e(urlencode({'tenant': tenant, 'offset': offset + PAGE_SIZE}))}'>بعدی »</a>"
+        body = f"<p class=muted>{total:,} گزارش در انتظار</p>" + body + f"<p>{nav}</p>"
         return self.page(session, "reports", "گزارش‌های تخلف", body,
                          tools=await self.selector(session, tenant, "/panel/reports"),
                          flash=e(request.query.get("done", "")))
@@ -920,16 +1091,53 @@ class FilesWeb:
         tenant = self.tenant_of(session, data.get("tenant"))
         report_id = str(data.get("report", "")).strip()
         action = str(data.get("action", "")).strip()
-        if not is_uint(report_id) or action not in {"resolve", "dismiss"}:
+        if not is_uint(report_id) or action not in {"resolve", "dismiss", "disable_link", "delete_file", "release"}:
             raise self.back("/panel/reports", tenant, "درخواست نامعتبر بود.")
         report = await self.store.get_report(int(report_id))
         if report is None or (not session.is_master and report.tenant_id != tenant):
             raise self.back("/panel/reports", tenant, "این گزارش پیدا نشد.")
+        # The two direct actions (finding #5 of the 1.6.0 review: "no action is possible from the
+        # same page -- only mark reviewed or dismiss") take effect on the FILE/LINK first, then
+        # fall through to resolve_report() below exactly like "resolve" -- taking action on a
+        # report IS resolving it, there is no separate un-acted-but-handled state to track.
+        if action == "disable_link":
+            await self.svc.for_tenant(report.tenant_id).revoke_link(report.link_id, actor=self.actor(session))
+            action = "resolve"
+        elif action == "delete_file":
+            await self.svc.delete_files(self.svc.for_tenant(report.tenant_id), [report.file_id],
+                                        actor=self.actor(session))
+            action = "resolve"
+        elif action == "release":
+            # The reports behind an automatic hold were judged unfounded: lift the hold (every
+            # link works again, unchanged) and dismiss ALL pending reports on that file, so the
+            # same reports cannot immediately re-trigger the hold.
+            files = self.svc.for_tenant(report.tenant_id)
+            released = await files.release_file(report.file_id, actor=self.actor(session))
+            count = await self.store.dismiss_pending_reports_for_file(
+                tenant_id=report.tenant_id, file_id=report.file_id, resolved_by=session.user_id)
+            done = (f"فایل دوباره در دسترس است؛ {count} گزارش رد شد." if released
+                    else f"{count} گزارش رد شد.")
+            raise self.back("/panel/reports", tenant, done)
         result = await self.store.resolve_report(
             int(report_id), resolved_by=session.user_id, dismiss=action == "dismiss")
-        done = "گزارش بررسی‌شده علامت‌گذاری شد." if result is not None and action == "resolve" else (
-            "گزارش رد شد." if result is not None else "این گزارش قبلاً رسیدگی شده بود.")
+        if result is not None and action == "dismiss":
+            # Dismissing reports can drop a held file back below the threshold: release it then,
+            # so "dismiss" never leaves a file stuck offline with no reports left to explain it.
+            remaining = await self.store.count_pending_reporters(tenant_id=report.tenant_id,
+                                                                 file_id=report.file_id)
+            if remaining < REPORT_AUTO_HIDE_THRESHOLD:
+                await self.svc.for_tenant(report.tenant_id).release_file(
+                    report.file_id, actor=self.actor(session))
+        if result is None:
+            done = "این گزارش قبلاً رسیدگی شده بود."
+        elif data.get("action") == "disable_link":
+            done = "لینک غیرفعال شد و گزارش بررسی‌شده علامت‌گذاری شد."
+        elif data.get("action") == "delete_file":
+            done = "فایل حذف شد و گزارش بررسی‌شده علامت‌گذاری شد."
+        else:
+            done = "گزارش بررسی‌شده علامت‌گذاری شد." if action == "resolve" else "گزارش رد شد."
         raise self.back("/panel/reports", tenant, done)
+
     async def bots_page(self, request: web.Request) -> web.Response:
         session = await self.session(request)
         if not session.is_master:
@@ -1306,7 +1514,10 @@ def create_app(service: Any) -> web.Application:
     r = app.router
     r.add_get("/healthz", w.health)
     r.add_get("/panel/health", w.health_json)
+    r.add_get("/privacy", w.privacy_page)
+    r.add_get("/terms", w.terms_page)
     r.add_get("/static/app.css", w.css)
+    r.add_get("/static/app.js", w.js)
     r.add_get("/d/{token}", w.landing, allow_head=False)
     r.add_post("/d/{token}", w.password)
     r.add_route("GET", "/d/{token}/raw", w.raw)

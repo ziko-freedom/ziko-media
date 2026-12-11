@@ -95,7 +95,7 @@ async def test_pre_existing_rows_are_searchable_after_upgrading_from_an_older_sc
     have them backfilled into the index by migration v7, not just newly-inserted rows."""
     import aiosqlite
 
-    from zikomedia.migrations import MIGRATIONS
+    from zikomedia.migrations import LATEST, MIGRATIONS
     path = tmp_path / "files.sqlite3"
     conn = await aiosqlite.connect(str(path))
     for version, sql in MIGRATIONS[:6]:  # stop right before the FTS5 migration
@@ -108,7 +108,7 @@ async def test_pre_existing_rows_are_searchable_after_upgrading_from_an_older_sc
 
     store = FileStore(path)
     await store.initialize()  # runs migration 7, including the backfill
-    assert await store.schema_version() == 7
+    assert await store.schema_version() == LATEST  # initialize() applies EVERY pending migration
     found, total = await store.for_tenant(101).list_files(query="legacy_report")
     assert total == 1 and found[0].name == "legacy_report.pdf"
     await store.close()

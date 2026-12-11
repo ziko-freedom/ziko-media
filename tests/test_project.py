@@ -1,6 +1,7 @@
 """Project hygiene: separate from ZIKO, installer syntax, service paths."""
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -20,7 +21,7 @@ def test_no_dependency_on_ziko() -> None:
         assert "ziko-assistant" not in text and "ziko.service" not in text, name
 
 
-@pytest.mark.parametrize("script", ["install.sh", "scripts/uninstall.sh"])
+@pytest.mark.parametrize("script", ["install.sh", "scripts/uninstall.sh", "scripts/publish-and-update.sh"])
 def test_shell_scripts_parse(script: str) -> None:
     if shutil.which("bash") is None:
         pytest.skip("bash not available")
@@ -54,3 +55,110 @@ def test_installer_supports_rollback() -> None:
     assert 'git -C "$APP_DIR" rev-parse HEAD >"$PRE_UPDATE_COMMIT_FILE"' in text
     assert text.count('git -C "$APP_DIR" reset --quiet --hard') >= 3  # update, rollback, auto-rollback
     assert "rolling back the code automatically" in text
+
+
+def test_legal_commands_are_registered_in_every_bots_command_menu() -> None:
+    """Regression for finding #4 of the 1.6.0 review: /privacy, /terms, /paysupport and
+    /delete_my_data had working handlers (zikomedia/bot.py) but were never passed to
+    set_my_commands anywhere, so they stayed invisible in Telegram's own command menu for both
+    the master bot (main.py) and every child/file bot (runner.py)."""
+    legal = ("privacy", "terms", "paysupport", "delete_my_data")
+    main_src = (ROOT / "zikomedia" / "main.py").read_text(encoding="utf-8")
+    runner_src = (ROOT / "zikomedia" / "runner.py").read_text(encoding="utf-8")
+    for cmd in legal:
+        assert f'command="{cmd}"' in runner_src, f"{cmd} missing from runner.py's set_my_commands"
+        # main.py registers two scopes (default + per-admin BotCommandScopeChat); both must list it.
+        assert main_src.count(f'command="{cmd}"') >= 2, f"{cmd} missing from one of main.py's command scopes"
+
+
+def test_update_resolves_a_version_tag_instead_of_trusting_the_bare_branch_tip() -> None:
+    """Regression for S5 of the 1.6.0 review: --update (and a fresh clone) used to run
+    `git fetch` + `git reset --hard origin/$BRANCH` straight away -- whatever the floating
+    branch tip happened to be at that exact moment, with no version or signature check at all.
+    resolve_update_target() (1.6.1) resolves a real `vX.Y.Z` release tag and checks its GPG
+    signature when one exists; callers must use ITS result, not the raw branch ref, and must
+    check its exit status since a `die` inside it only kills the command-substitution subshell."""
+    text = (ROOT / "install.sh").read_text(encoding="utf-8")
+    assert "resolve_update_target()" in text
+    assert "verify-tag" in text
+    assert "ZM_REQUIRE_SIGNED_TAG" in text
+    # No remaining call site resets straight to the unverified branch ref -- every reset in the
+    # code-update section must go through $update_target, resolve_update_target()'s own output.
+    assert 'reset --quiet --hard "origin/$BRANCH"' not in text
+    assert text.count('reset --quiet --hard "$update_target"') == 2  # update path + fresh clone
+    # Every caller of resolve_update_target() in a command substitution must check its exit
+    # status (the "|| die" right after it) -- a bare assignment would silently continue with an
+    # empty/stale $update_target if the subshell's die() fired.
+    assert text.count('"$(resolve_update_target "$APP_DIR" "$BRANCH")" \\\n    || die') == 2
+
+
+def test_publish_script_refuses_secrets_gates_tests_and_signs_tags_when_possible() -> None:
+    """Regression for finding #7 of the 1.6.0 review: `git add -A` staged everything with no
+    check, pushed straight to main with no test gate, and tagged without ever signing."""
+    text = (ROOT / "scripts" / "publish-and-update.sh").read_text(encoding="utf-8")
+    # Secret-file guard, before the commit.
+    assert "ZM_ALLOW_SENSITIVE_COMMIT" in text
+    assert text.index("git diff --cached --name-only") < text.index('git commit -q -m "ZIKO Media $VERSION"')
+    # Test gate, before the commit (1.6.2: and with the project's own venv, not just python3).
+    assert "ZM_SKIP_TESTS" in text and '"$py" -m pytest -q' in text and ".venv/bin/python" in text
+    push = text.index('git push -q -u origin "$BRANCH"')
+    assert text.index('"$py" -m pytest -q') < text.index('git commit -q -m "ZIKO Media $VERSION"') < push
+    # Signed tag when the operator has a signing key configured; same TAG either way.
+    assert "git tag -s" in text and "user.signingkey" in text
+    assert text.index('git tag -s "$TAG"') < push
+
+
+def test_publish_script_refuses_changed_code_under_an_existing_tag() -> None:
+    """F-14 of the 1.6.1 audit: publishing changed code without bumping the version pushed a
+    commit that servers never deploy (update only moves to a NEW vX.Y.Z tag). F-15: the branch
+    was hard-coded to main and a fresh folder could not push onto existing remote history."""
+    text = (ROOT / "scripts" / "publish-and-update.sh").read_text(encoding="utf-8")
+    assert "already exists for different code; bump the version" in text
+    assert 'git diff --cached --quiet "$tagged" --' in text
+    assert "version mismatch" in text  # __init__.py and pyproject.toml must agree
+    assert 'git reset -q --soft "origin/$BRANCH"' in text
+    assert "git push -u origin main" not in text
+    assert 'sudo ZM_BRANCH="$BRANCH" ziko-media update' in text
+
+
+def test_rollback_brings_the_database_schema_back_with_the_code() -> None:
+    """F-03 of the 1.6.1 audit: code-only rollback left a database migrated by the newer release,
+    which the older code refuses to open. Both rollback paths must call ensure_db_fits_code
+    after moving the code back and before starting the service."""
+    text = (ROOT / "install.sh").read_text(encoding="utf-8")
+    assert "ensure_db_fits_code() {" in text
+    assert 'snap="$db.pre-v${code_v}-upgrade.bak"' in text  # name written by store.py
+    rollback = text[text.index('if [[ "$ROLLBACK" -eq 1 ]]; then'):]
+    assert rollback.index("ensure_db_fits_code") < rollback.index('systemctl restart "$SERVICE"')
+    auto = text[text.index("rolling back the code automatically"):]
+    assert auto.index("ensure_db_fits_code") < auto.index('systemctl restart "$SERVICE"')
+    store_src = (ROOT / "zikomedia" / "store.py").read_text(encoding="utf-8")
+    assert 'f"{self.path.name}.pre-v{current_version}-upgrade.bak"' in store_src
+
+
+def test_installer_runs_from_a_private_copy() -> None:
+    """`git reset --hard` rewrites install.sh while bash is still reading it; it re-executes
+    itself from a temporary copy first."""
+    text = (ROOT / "install.sh").read_text(encoding="utf-8")
+    assert text.index('exec bash "$ZM_INSTALL_COPY" "$@"') < text.index("git -C")
+
+
+def test_ci_runs_on_release_branches() -> None:
+    """F-05 of the 1.6.1 audit: pushes to release/* were never tested."""
+    text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert '"release/**"' in text and "scripts/publish-and-update.sh" in text
+
+
+def test_no_inline_scripts_or_event_handlers_in_web_pages() -> None:
+    """F-01/F-10 of the 1.6.1 audit: the CSP blocks inline <script> and onclick=..., so the
+    fragment login and the delete confirmation silently did nothing."""
+    import ast
+    src = (ROOT / "zikomedia" / "web.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    docstrings = {id(node.value) for node in ast.walk(tree)
+                  if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)}
+    literals = [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)
+                and isinstance(node.value, str) and id(node) not in docstrings]
+    for text in literals:  # every HTML fragment the server can emit (comments/docstrings excluded)
+        assert "<script>" not in text and not re.search(r"\son[a-z]+=", text), text[:80]
+    assert "script-src 'self'" in src

@@ -121,7 +121,7 @@ async def test_submitting_the_same_receipt_photo_twice_is_detectable_afterwards(
     FileStore.find_receipts_by_photo links them -- this is what lets a reviewing admin be warned,
     without the router needing to block or reject either submission itself."""
     ctl, registry, dp, bot, session = await harness(
-        tmp_path, ZM_CARD_NUMBER="6037-0000-0000-0000", ZM_CARD_HOLDER="Admin")
+        tmp_path, ZM_ENABLE_MANUAL_PAYMENT="1", ZM_CARD_NUMBER="6037-0000-0000-0000", ZM_CARD_HOLDER="Admin")
     service = ctl.current()
     assert service is not None
     plan = await service.store.create_plan(name="Gold", quota_mb=1024, price_toman=50_000,
@@ -143,9 +143,30 @@ async def test_submitting_the_same_receipt_photo_twice_is_detectable_afterwards(
     await ctl.close()
 
 
+async def test_receive_receipt_still_succeeds_when_the_photo_cannot_be_downloaded_for_hashing(
+        tmp_path: Path) -> None:
+    """The SHA-256 content-hash step (finding #6 of the 1.6.0 review, master.py::receive_receipt)
+    is best-effort: this test's stub Bot session cannot actually serve file content, so the
+    download must fail internally and get caught -- the receipt is still recorded successfully,
+    exactly like a receipt submitted before this feature existed, just with photo_sha256=None."""
+    ctl, registry, dp, bot, session = await harness(
+        tmp_path, ZM_ENABLE_MANUAL_PAYMENT="1", ZM_CARD_NUMBER="6037-0000-0000-0000", ZM_CARD_HOLDER="Admin")
+    service = ctl.current()
+    assert service is not None
+    plan = await service.store.create_plan(name="Gold", quota_mb=1024, price_toman=50_000,
+                                            duration_days=30, actor="admin:1")
+    await dp.feed_update(bot, press(OWNER, PlanCB(action="pick", bot_id=BOT_ID, plan_id=plan.id).pack()))
+    await dp.feed_update(bot, photo_message(OWNER))
+    assert any("ثبت شد" in t for t in sent_texts(session))  # still succeeds despite the failed download
+    pending = await service.store.list_pending_receipts()
+    assert len(pending) == 1 and pending[0].photo_sha256 is None
+    await registry.close()
+    await ctl.close()
+
+
 async def test_full_upgrade_flow_activates_the_plan_on_approval(tmp_path: Path) -> None:
     ctl, registry, dp, bot, session = await harness(
-        tmp_path, ZM_CARD_NUMBER="6037-0000-0000-0000", ZM_CARD_HOLDER="Admin")
+        tmp_path, ZM_ENABLE_MANUAL_PAYMENT="1", ZM_CARD_NUMBER="6037-0000-0000-0000", ZM_CARD_HOLDER="Admin")
     service = ctl.current()
     assert service is not None
     plan = await service.store.create_plan(name="Gold", quota_mb=1024, price_toman=50_000,
@@ -176,7 +197,8 @@ async def test_full_upgrade_flow_activates_the_plan_on_approval(tmp_path: Path) 
 
 
 async def test_rejecting_a_receipt_does_not_activate_the_plan(tmp_path: Path) -> None:
-    ctl, registry, dp, bot, _session = await harness(tmp_path, ZM_CARD_NUMBER="6037-0000-0000-0000")
+    ctl, registry, dp, bot, _session = await harness(
+        tmp_path, ZM_ENABLE_MANUAL_PAYMENT="1", ZM_CARD_NUMBER="6037-0000-0000-0000")
     service = ctl.current()
     plan = await service.store.create_plan(name="Gold", quota_mb=1024, price_toman=50_000,
                                            duration_days=30, actor="admin:1")
@@ -192,7 +214,8 @@ async def test_rejecting_a_receipt_does_not_activate_the_plan(tmp_path: Path) ->
 
 
 async def test_a_stranger_cannot_upgrade_someone_elses_bot(tmp_path: Path) -> None:
-    ctl, registry, dp, bot, session = await harness(tmp_path, ZM_CARD_NUMBER="6037-0000-0000-0000")
+    ctl, registry, dp, bot, session = await harness(
+        tmp_path, ZM_ENABLE_MANUAL_PAYMENT="1", ZM_CARD_NUMBER="6037-0000-0000-0000")
     await dp.feed_update(bot, press(STRANGER, PlanCB(action="plans", bot_id=BOT_ID).pack()))
     assert any("پیدا نشد" in t for t in sent_texts(session))
     service = ctl.current()
@@ -202,7 +225,8 @@ async def test_a_stranger_cannot_upgrade_someone_elses_bot(tmp_path: Path) -> No
 
 
 async def test_picking_an_inactive_plan_is_refused(tmp_path: Path) -> None:
-    ctl, registry, dp, bot, session = await harness(tmp_path, ZM_CARD_NUMBER="6037-0000-0000-0000")
+    ctl, registry, dp, bot, session = await harness(
+        tmp_path, ZM_ENABLE_MANUAL_PAYMENT="1", ZM_CARD_NUMBER="6037-0000-0000-0000")
     service = ctl.current()
     plan = await service.store.create_plan(name="Gold", price_toman=1, duration_days=30, actor="admin:1")
     await service.store.set_plan_active(plan.id, False, actor="admin:1")
@@ -214,7 +238,8 @@ async def test_picking_an_inactive_plan_is_refused(tmp_path: Path) -> None:
 
 
 async def test_a_non_photo_message_is_rejected_while_waiting_for_a_receipt(tmp_path: Path) -> None:
-    ctl, registry, dp, bot, session = await harness(tmp_path, ZM_CARD_NUMBER="6037-0000-0000-0000")
+    ctl, registry, dp, bot, session = await harness(
+        tmp_path, ZM_ENABLE_MANUAL_PAYMENT="1", ZM_CARD_NUMBER="6037-0000-0000-0000")
     service = ctl.current()
     plan = await service.store.create_plan(name="Gold", price_toman=1, duration_days=30, actor="admin:1")
     await dp.feed_update(bot, press(OWNER, PlanCB(action="pick", bot_id=BOT_ID, plan_id=plan.id).pack()))

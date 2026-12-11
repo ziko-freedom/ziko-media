@@ -26,7 +26,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from zikomedia import __version__
-from zikomedia.backup_crypto import encrypt_file, generate_keypair
+from zikomedia.backup_crypto import BackupCryptoError, decrypt_file, encrypt_file, generate_keypair
 from zikomedia.numbers import is_uint, parse_uint
 from zikomedia.settings import DEFAULT_DATA_DIR, DEFAULT_ENV_FILE, parse_admin_ids, parse_env_file
 
@@ -841,6 +841,7 @@ def service_menu(menu: Menu) -> None:
 
 
 BACKUP_KEEP = 14  # oldest archives beyond this count are deleted after a successful backup
+PRE_UPDATE_KEEP = 3  # pre-update backups (Rollback) kept beyond the normal rotation
 BACKUP_EXCLUDE_DIRS = {"bot-api"}  # the local Bot API's own file cache: large and re-creatable
 
 
@@ -874,7 +875,12 @@ def backup_now(values: dict[str, str]) -> Path | None:
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     os.chmod(target, 0o600)
-    for old_backup in sorted(BACKUP_DIR.glob("ziko-media-*.tar.gz"))[:-BACKUP_KEEP]:
+    # The trailing "*" also matches "<name>.tar.gz.enc" (see export_encrypted_backup): without
+    # it, an .enc file never has this suffix exactly and this loop would never see it, so .enc
+    # exports built up forever while the loop kept rotating only their plaintext siblings (fixed
+    # in 1.6.1 -- this was finding #2 of the 1.6.0 review). "pre-update-*" backups do not match
+    # this pattern (it has no leading wildcard) and are intentionally never rotated by this loop.
+    for old_backup in sorted(BACKUP_DIR.glob("ziko-media-*.tar.gz*"))[:-BACKUP_KEEP]:
         try:
             old_backup.unlink()
         except OSError:
@@ -889,7 +895,18 @@ def pre_update_backup(values: dict[str, str]) -> Path | None:
     if target is None:
         return None
     pre_update = target.with_name(f"pre-update-{target.name}")
-    shutil.copy2(target, pre_update)
+    try:
+        os.link(target, pre_update)  # same bytes, no second copy on disk (same directory)
+    except OSError:
+        shutil.copy2(target, pre_update)
+    # Kept outside the 14-slot rotation, but no longer forever (1.6.2): every update used to add
+    # one more full copy of the data, until the disk filled up. The newest few are enough to
+    # roll back the last update or two.
+    for old in sorted(BACKUP_DIR.glob("pre-update-ziko-media-*.tar.gz"))[:-PRE_UPDATE_KEEP]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
     return pre_update
 
 
@@ -905,19 +922,16 @@ def ensure_backup_keypair(menu: "Menu") -> bytes | None:
     server: if it isn't copied off this screen now, it is gone, and every future export is
     encrypted to a key nobody can ever open. Returns None if the operator does not confirm
     having saved it (so the caller can abort cleanly instead of leaving a half-done export).
+
+    The public key is written to disk ONLY after the operator confirms the private key was
+    saved off-server. Writing it earlier would mean an unconfirmed run still leaves a public
+    key on disk; a later run would then silently reuse it and never show the private key
+    again (bug fixed in 1.6.1): this was exactly the key-loss path.
     """
     if BACKUP_PUBLIC_KEY.is_file():
         return BACKUP_PUBLIC_KEY.read_bytes()
     warn("no backup encryption key exists yet; one will be generated now")
     private_pem, public_pem = generate_keypair()
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = BACKUP_PUBLIC_KEY.with_name(f".{BACKUP_PUBLIC_KEY.name}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)  # not secret: encrypt-only
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(public_pem)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(tmp, BACKUP_PUBLIC_KEY)
     print()
     box("SAVE THIS PRIVATE KEY NOW -- shown once, never stored on this server", [
         "Copy everything between the BEGIN/END lines below to a password manager or an",
@@ -926,17 +940,29 @@ def ensure_backup_keypair(menu: "Menu") -> bytes | None:
     ])
     print(private_pem.decode("ascii"))
     if not menu.confirm("I have copied the private key above to a safe place OFF this server"):
-        fail("export cancelled; the public key was still saved, so you can export once you have "
-            "safely stored the private key (rerun this and confirm next time)")
+        fail("export cancelled; nothing was saved on this server. Run again: a NEW key pair "
+            "will be generated and the private key shown once more -- the one just shown above "
+            "is now gone for good.")
         return None
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = BACKUP_PUBLIC_KEY.with_name(f".{BACKUP_PUBLIC_KEY.name}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)  # not secret: encrypt-only
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(public_pem)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(tmp, BACKUP_PUBLIC_KEY)
     return public_pem
 
 
-def export_encrypted_backup(menu: "Menu", values: dict[str, str]) -> Path | None:
+def export_encrypted_backup(menu: "Menu", values: dict[str, str]) -> tuple[Path, Path] | None:
     """Makes a fresh plaintext backup (same as "Backup now", still needed locally for Rollback)
     and ALSO writes an encrypted copy of it meant to leave this server. The plaintext archive is
     not touched or deleted by this -- deleting it is a separate, deliberate choice the operator
-    makes after confirming the encrypted copy is safely stored elsewhere."""
+    makes after confirming the encrypted copy is safely stored elsewhere.
+
+    Returns (encrypted, plaintext) so the caller can tell the operator exactly which plaintext
+    file -- still holding the same secrets the encrypted copy protects -- is sitting next to it."""
     target = backup_now(values)
     if target is None:
         return None
@@ -945,7 +971,7 @@ def export_encrypted_backup(menu: "Menu", values: dict[str, str]) -> Path | None
         return None
     encrypted = target.with_name(f"{target.name}.enc")
     encrypt_file(target, encrypted, public_pem)
-    return encrypted
+    return encrypted, target
 
 
 def restore_backup(archive: Path, target_dir: Path) -> None:
@@ -1011,6 +1037,41 @@ def restore_and_restart(values: dict[str, str], archive: Path) -> None:
             f"The previous data is kept at {safety} if you need to revert this restore.")
 
 
+PRE_UPDATE_COMMIT = "pre-update-commit.txt"  # written into the data dir by install.sh --update
+
+
+def rollback_code_and_data(values: dict[str, str], archive: Path) -> int:
+    """Rollback = BOTH the data and the code from right before the last Update.
+
+    Before 1.6.2 this restored only the data and restarted whatever code was installed: the
+    newer code then simply migrated the restored database forward again, and "install.sh
+    --rollback" (code only) left a database whose schema the older code refuses to open
+    (store.py: "schema vN is newer than this release") -- finding F-03 of the 1.6.1 audit.
+
+    Order matters: stop; restore the pre-update data (schema of the OLD code); put back the
+    recorded pre-update commit, which the restored data dir does not contain (the backup is
+    taken before install.sh records it); then let install.sh --rollback move the code back and
+    start the service, so the newer code never runs against the restored data in between.
+    """
+    commit_file = data_dir(values) / PRE_UPDATE_COMMIT
+    commit = commit_file.read_text().strip() if commit_file.is_file() else ""
+    restart_service("stop")
+    try:
+        safety = restore_backup_over_live_data(values, archive)
+    except (StorageRestoreError, OSError, FileNotFoundError, tarfile.TarError) as exc:
+        fail(f"restore failed, nothing was changed: {exc}")
+        restart_service("start")
+        return 1
+    done(f"data restored from {archive.name}; the previous data is kept at {safety}")
+    if not re.fullmatch(r"[0-9a-f]{7,64}", commit):
+        warn("no pre-update code version was recorded; only the data was restored")
+        restart_service("start")
+        return 0 if service_state() == "active" else 1
+    restored_commit_file = data_dir(values) / PRE_UPDATE_COMMIT
+    restored_commit_file.write_text(commit + "\n")
+    return subprocess.call(["bash", str(APP_DIR / "install.sh"), "--rollback"])
+
+
 def restore_menu(menu: Menu, values: dict[str, str]) -> None:
     page("Restore from backup")
     backups = sorted(BACKUP_DIR.glob("*ziko-media-*.tar.gz"), reverse=True)
@@ -1043,7 +1104,7 @@ MAIN_ITEMS = (
     "Export encrypted backup   safe copy to take off this server",
     "Restore from backup    stops the service, keeps a copy of the current data",
     "Update                 latest version, keeps settings and files",
-    "Rollback               restore the pre-update backup made by Update",
+    "Rollback               code AND data from right before the last Update",
     "Uninstall",
 )
 
@@ -1083,19 +1144,26 @@ def interactive() -> int:
             target = backup_now(values)
             if target:
                 done(f"{target} ({human(target.stat().st_size)})")
-                warn("it contains bot-tokens.key AND files-secret.key (download-link signing key): "
-                    "keep it private and off this server; anyone with this archive can decrypt every "
-                    "connected bot's token and forge valid download links")
+                warn("it contains bot-tokens.key, files-secret.key (download-link signing key), AND "
+                    "blobs-secret.key (if ZM_ENCRYPT_BLOBS is on -- the key every stored file is "
+                    "encrypted with): keep it private and off this server; anyone with this archive "
+                    "can decrypt every connected bot's token, forge valid download links, AND decrypt "
+                    "every stored file")
             menu.pause()
         elif choice == 8:
             page("Export encrypted backup")
             note("this makes a fresh backup (like \"Backup now\") and ALSO an encrypted copy of "
                 "it, safe to copy off this server even over an untrusted channel")
-            encrypted = export_encrypted_backup(menu, values)
-            if encrypted:
+            result = export_encrypted_backup(menu, values)
+            if result:
+                encrypted, plaintext = result
                 done(f"{encrypted} ({human(encrypted.stat().st_size)})")
                 note("copy this .enc file off the server now; decrypt it later with your saved "
                     "private key (see docs/ARCHITECTURE.md for the decrypt steps)")
+                warn(f"the plaintext backup this was made from is STILL on disk at {plaintext} "
+                    "and holds the same secrets (bot tokens, the download-link signing key) -- "
+                    "it is kept for Rollback and is NOT deleted automatically; delete it yourself "
+                    "once the .enc copy above is safely stored off this server, if you want to")
             menu.pause()
         elif choice == 9:
             restore_menu(menu, values)
@@ -1109,8 +1177,9 @@ def interactive() -> int:
             archive = latest_pre_update_backup()
             if archive is None:
                 fail("no pre-update backup was found (Update makes one automatically before it runs)")
-            elif menu.confirm(f"Restore {archive.name}? The service will be stopped and restarted"):
-                restore_and_restart(values, archive)
+            elif menu.confirm(f"Roll back code and data to {archive.name}? The service will be "
+                              "stopped; changes made since that Update are kept aside, not merged"):
+                rollback_code_and_data(values, archive)
             menu.pause()
         elif choice == 12:
             page("Uninstall")
@@ -1134,11 +1203,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub.add_parser("restart", help="restart the service")
     sub.add_parser("backup", help="back up data to /var/backups/ziko-media")
     sub.add_parser("update", help="update to the latest code (keeps settings and data)")
+    rollback = sub.add_parser("rollback", help="undo the last update: code AND data from just before it")
+    rollback.add_argument("--yes", action="store_true", help="required: confirms the rollback")
     sub.add_parser("version", help="show the version")
+    decrypt = sub.add_parser(
+        "decrypt-backup",
+        help="decrypt a .tar.gz.enc export made by \"Export encrypted backup\" "
+             "(run on YOUR OWN computer -- never on this server, and never needs root)")
+    decrypt.add_argument("--in", dest="in_file", required=True, metavar="FILE.tar.gz.enc")
+    decrypt.add_argument("--key", dest="key_file", required=True, metavar="PRIVATE_KEY.pem",
+                         help="the private key PEM file you saved OFF this server when the export key was made")
+    decrypt.add_argument("--out", dest="out_file", required=True, metavar="FILE.tar.gz")
     args = parser.parse_args(argv)
 
     if args.command == "version":
         print(f"ziko-media {__version__}")
+        return 0
+    if args.command == "decrypt-backup":
+        try:
+            decrypt_file(Path(args.in_file), Path(args.out_file), Path(args.key_file).read_bytes())
+        except (BackupCryptoError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(f"decrypted to {args.out_file}")
         return 0
     if os.geteuid() != 0:
         print("Run with sudo: sudo ziko-media", file=sys.stderr)
@@ -1175,7 +1262,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(target)
         return 0 if target else 1
     if args.command == "update":
+        # Same as the menu's Update (1.6.2): a pre-update backup first, so `rollback` below and
+        # the menu's Rollback always have the data from right before THIS update.
+        if pre_update_backup(values) is None:
+            print("error: the pre-update backup failed; update aborted", file=sys.stderr)
+            return 1
         return subprocess.call(["bash", str(APP_DIR / "install.sh"), "--update"])
+    if args.command == "rollback":
+        archive = latest_pre_update_backup()
+        if archive is None:
+            print("error: no pre-update backup found (update makes one first)", file=sys.stderr)
+            return 1
+        if not args.yes:
+            print(f"would roll back code and data to {archive.name}; re-run with --yes", file=sys.stderr)
+            return 2
+        return rollback_code_and_data(values, archive)
     return 0
 
 

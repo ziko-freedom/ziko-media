@@ -42,7 +42,14 @@ class FilesService:
         self.store = store or FileStore(
             config.db_path, max_file_mb=config.max_file_mb, default_expiry_days=config.default_expiry_days,
             max_expiry_days=config.max_expiry_days, quota_mb=config.tenant_quota_mb)
-        self.backend = backend or LocalBackend(config.storage_dir)
+        # `or None`: a config built directly (not via from_env) may have encrypt_blobs=True but an
+        # empty blob_key -- passing b"" would make AESGCM raise on the first upload. The key is
+        # always passed for READING when one exists (from_env loads an existing key file even
+        # with encryption off), so turning ZM_ENCRYPT_BLOBS off never strands encrypted blobs.
+        blob_key = config.blob_key or None
+        self.backend = backend or LocalBackend(
+            config.storage_dir,
+            encryption_key=blob_key if config.encrypt_blobs else None, read_key=blob_key)
         self.ingestor = Ingestor(self.backend)
         self.hooks = PlatformHooks()
         self.usernames: dict[int, str] = {}  # tenant_id -> bot username (for t.me delivery links)
@@ -59,6 +66,11 @@ class FilesService:
         if not config.enabled:
             return None
         config = config.with_secret(load_or_create_secret(data_dir / "files-secret.key"))
+        blob_key_file = data_dir / "blobs-secret.key"
+        if config.encrypt_blobs or blob_key_file.is_file():
+            # Created only when encryption is on; an existing one is always loaded, so blobs
+            # encrypted while it was on stay readable after it is switched off again.
+            config = config.with_blob_key(load_or_create_secret(blob_key_file))
         return cls(config, admin_ids=admin_ids)
 
     async def initialize(self) -> None:
@@ -102,10 +114,14 @@ class FilesService:
         return f"https://t.me/{username}?start={token}" if username else None
 
     async def issue_login_url(self, *, user_id: int, tenant_id: int) -> str:
-        """One-time dashboard login link. Platform admins on the master bot get the master scope."""
+        """One-time dashboard login link. Platform admins on the master bot get the master scope.
+
+        The token travels in the URL FRAGMENT (``#t=...``), never the query string: a fragment
+        is never sent to the server, so it cannot land in this server's access log, a reverse
+        proxy's log, or a Referer header the way ``?t=...`` could."""
         scope = MASTER_SCOPE if tenant_id == MASTER_TENANT and user_id in self.admin_ids else tenant_id
         token = await self.store.issue_login_token(user_id=user_id, scope=scope)
-        return f"{self.config.public_url}/panel/login?t={token}"
+        return f"{self.config.public_url}/panel/login#t={token}"
 
     async def delete_files(self, files: TenantFiles, file_ids: Iterable[int], *, actor: str) -> None:
         """Deletes files of ONE tenant and removes blobs nothing refers to any more."""

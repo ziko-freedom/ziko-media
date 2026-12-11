@@ -22,6 +22,13 @@ def _build_recording_session() -> Any:
 
         async def make_request(self, bot: Any, method: Any, timeout: Any = None) -> Any:
             self.calls.append((type(method).__name__, method.model_dump(exclude_none=True)))
+            if type(method).__name__ == "GetMe":
+                # A real bot identity (bot.me() is used for t.me links), not the generic True.
+                me_type = getattr(method, "__returning__", User)
+                try:
+                    return me_type(id=999_000_001, is_bot=True, first_name="bot", username="test_bot")
+                except Exception:
+                    return User(id=999_000_001, is_bot=True, first_name="bot", username="test_bot")
             returning = str(getattr(method, "__returning__", bool))
             if "Message" in returning and "Union" not in returning and "bool" not in returning:
                 return Message(message_id=5000 + len(self.calls), date=1795700000,

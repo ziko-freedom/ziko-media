@@ -116,3 +116,15 @@ async def test_cache_respects_its_ttl_and_refreshes_after_it_expires(tmp_path: P
     assert first is not second  # a fresh TenantSettings instance was built, not the stale one
     assert first == second  # but with identical field values (nothing actually changed)
     await svc.store.close()
+
+
+async def test_set_platform_defaults_is_never_served_stale(tmp_path: Path) -> None:
+    """Assigning store.defaults[...] directly was served stale from this cache (3 of the 6 baseline
+    test failures in the 1.6.1 audit); set_platform_defaults() changes the value AND clears it."""
+    svc = await make_service(tmp_path)
+    assert (await svc.for_tenant(101).settings()).web_limit_mb == svc.store.defaults["max_file_mb"]
+    svc.store.set_platform_defaults(max_file_mb=0)
+    assert (await svc.for_tenant(101).settings()).web_limit_mb == 0
+    with pytest.raises(KeyError):
+        svc.store.set_platform_defaults(not_a_setting=1)
+    await svc.store.close()

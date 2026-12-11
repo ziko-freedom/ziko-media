@@ -31,6 +31,7 @@ STATE_KEYS = {
     "exhausted": "state.exhausted",
     "suspended": "state.suspended",
     "banned": "state.banned",
+    "held": "state.held",
 }
 JOINED = {"creator", "administrator", "member"}
 SENDERS = {  # kind -> (bot method, argument name)

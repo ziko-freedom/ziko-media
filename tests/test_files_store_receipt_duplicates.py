@@ -1,7 +1,8 @@
 """Duplicate payment-receipt photo detection (store.py: FileStore.find_receipts_by_photo,
-migration 10's photo_unique_id column) -- flags a reviewing admin that the same photo was
-submitted before, anywhere on the platform, without ever blocking or rejecting a submission by
-itself (a legitimate resubmission, e.g. after an earlier rejection, must still go through).
+migration 10's photo_unique_id column, and migration 12's photo_sha256 content-hash column) --
+flags a reviewing admin that the same photo was submitted before, anywhere on the platform,
+without ever blocking or rejecting a submission by itself (a legitimate resubmission, e.g. after
+an earlier rejection, must still go through).
 """
 from __future__ import annotations
 
@@ -98,4 +99,44 @@ async def test_different_photos_are_never_flagged_as_duplicates(tmp_path: Path) 
         photo_unique_id="UNIQ-B")
     assert await svc.store.find_receipts_by_photo(a.photo_unique_id, exclude_id=a.id) == []
     assert await svc.store.find_receipts_by_photo(b.photo_unique_id, exclude_id=b.id) == []
+    await svc.store.close()
+
+
+async def test_content_hash_catches_a_reupload_that_file_unique_id_alone_would_miss(tmp_path: Path) -> None:
+    """Regression for finding #6 of the 1.6.0 review: file_unique_id is stable only for the SAME
+    Telegram message/file; re-uploading the identical image (a fresh send, a screenshot of it)
+    gets a brand new file_unique_id, so the old single-key check would report no duplicate at
+    all. photo_sha256 (migration 12) catches it because the underlying bytes did not change."""
+    svc = await make_service(tmp_path)
+    plan = await svc.store.create_plan(name="Gold", quota_mb=4096, default_expiry_days=90,
+                                       price_toman=150_000, duration_days=30, actor="admin:1")
+    first = await svc.for_tenant(101).submit_receipt(
+        requested_by=7, plan_id=plan.id, amount_toman=150_000, photo_file_id="fid-a",
+        photo_unique_id="UNIQ-A", photo_sha256="hash-shared")
+    second = await svc.for_tenant(202).submit_receipt(
+        requested_by=8, plan_id=plan.id, amount_toman=150_000, photo_file_id="fid-b",
+        photo_unique_id="UNIQ-B",  # a DIFFERENT file_unique_id -- re-uploaded, not re-sent
+        photo_sha256="hash-shared")  # but the same underlying image bytes
+    by_unique_id_only = await svc.store.find_receipts_by_photo(second.photo_unique_id, exclude_id=second.id)
+    assert by_unique_id_only == []  # the old single-key check would have missed this entirely
+    by_both = await svc.store.find_receipts_by_photo(second.photo_unique_id,
+                                                      photo_sha256=second.photo_sha256, exclude_id=second.id)
+    assert len(by_both) == 1 and by_both[0].id == first.id
+    await svc.store.close()
+
+
+async def test_receipts_with_no_photo_sha256_are_never_falsely_matched(tmp_path: Path) -> None:
+    """A caller that could not download/hash the photo (network failure, outsized file) passes
+    None -- this must behave exactly like an old pre-migration-12 receipt: nothing to compare,
+    never a false positive against another NULL."""
+    svc = await make_service(tmp_path)
+    plan = await svc.store.create_plan(name="Gold", quota_mb=4096, default_expiry_days=90,
+                                       price_toman=150_000, duration_days=30, actor="admin:1")
+    a = await svc.for_tenant(101).submit_receipt(
+        requested_by=7, plan_id=plan.id, amount_toman=150_000, photo_file_id="fid-a", photo_unique_id="UNIQ-X")
+    b = await svc.for_tenant(202).submit_receipt(
+        requested_by=8, plan_id=plan.id, amount_toman=150_000, photo_file_id="fid-b", photo_unique_id="UNIQ-Y")
+    assert a.photo_sha256 is None and b.photo_sha256 is None
+    assert await svc.store.find_receipts_by_photo(a.photo_unique_id, photo_sha256=a.photo_sha256,
+                                                  exclude_id=a.id) == []
     await svc.store.close()

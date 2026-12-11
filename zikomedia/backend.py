@@ -39,22 +39,51 @@ class TooLarge(StorageError):
 
 
 class BlobWriter:
-    """File-like sink for aiogram's ``download_file``: hashes and counts while writing."""
+    """File-like sink for aiogram's ``download_file``: hashes and counts the PLAINTEXT while
+    writing, and -- when ``encryption_key`` is given -- transparently encrypts it to disk in
+    fixed-size chunks (zikomedia/blob_crypto.py, finding S10 of the 1.6.0 review) before anything
+    touches the filesystem. The hash and size always describe the plaintext, unchanged by
+    encryption: content-addressing, deduplication, and the receipt/report duplicate-detection
+    hash in store.py all depend on that staying true."""
 
-    def __init__(self, path: Path, limit: int) -> None:
+    def __init__(self, path: Path, limit: int, encryption_key: bytes | None = None) -> None:
         self.path = path
         self.limit = limit
         self.size = 0
         self._hash = hashlib.sha256()
         self._fh = open(path, "xb")  # noqa: SIM115 - closed in commit/abort
         self.closed = False
+        self._key = encryption_key
+        self._nonce_prefix: bytes | None = None
+        self._chunk_index = 0
+        self._buffer = bytearray()
+        if self._key is not None:
+            from zikomedia import blob_crypto
+            self._nonce_prefix = blob_crypto.new_nonce_prefix()
+            self._fh.write(blob_crypto.encode_header(self._nonce_prefix))
 
     def write(self, chunk: bytes) -> int:
-        self.size += len(chunk)
+        n = len(chunk)
+        self.size += n
         if self.size > self.limit:
             raise TooLarge("file exceeds the size limit")
         self._hash.update(chunk)
-        return self._fh.write(chunk)
+        if self._key is None:
+            self._fh.write(chunk)
+            return n
+        self._buffer += chunk
+        from zikomedia import blob_crypto
+        while len(self._buffer) >= blob_crypto.CHUNK_SIZE:
+            self._flush_chunk(blob_crypto.CHUNK_SIZE)
+        return n
+
+    def _flush_chunk(self, take: int) -> None:
+        from zikomedia import blob_crypto
+        plaintext = bytes(self._buffer[:take])
+        del self._buffer[:take]
+        ciphertext = blob_crypto.encrypt_chunk(self._key, self._nonce_prefix, self._chunk_index, plaintext)
+        self._fh.write(ciphertext)
+        self._chunk_index += 1
 
     def seek(self, *_args: object) -> int:  # aiogram calls seek(0) after downloading
         return 0
@@ -66,8 +95,14 @@ class BlobWriter:
     def sha256(self) -> str:
         return self._hash.hexdigest()
 
+    @property
+    def encrypted(self) -> bool:
+        return self._key is not None
+
     def finish(self) -> None:
         if not self.closed:
+            if self._key is not None and self._buffer:
+                self._flush_chunk(len(self._buffer))
             self._fh.flush()
             os.fsync(self._fh.fileno())
             self._fh.close()
@@ -122,9 +157,17 @@ class StorageBackend(Protocol):
 class LocalBackend:
     name = "local"
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, encryption_key: bytes | None = None, *,
+                 read_key: bytes | None = None) -> None:
         self.root = Path(root)
         self.incoming = self.root / "incoming"
+        # encryption_key: NEW writes are encrypted with it (None: written as plain bytes).
+        # read_key: decrypts blobs already encrypted on disk; defaults to encryption_key. Kept
+        # separate so an operator who turns ZM_ENCRYPT_BLOBS off again (or a 1.6.x default-off
+        # install that once had it on) can still serve every blob written while it was on.
+        # read() fails loudly rather than serving ciphertext if neither key is available.
+        self._key = encryption_key
+        self._read_key = read_key if read_key is not None else encryption_key
 
     def initialize(self) -> None:
         for directory in (self.root, self.incoming):
@@ -147,7 +190,7 @@ class LocalBackend:
         return path
 
     def new_writer(self, limit: int) -> BlobWriter:
-        return BlobWriter(self.incoming / f"{secrets.token_hex(16)}.part", limit)
+        return BlobWriter(self.incoming / f"{secrets.token_hex(16)}.part", limit, encryption_key=self._key)
 
     # A fixed safety margin for metadata, WAL files and other writes that are not blob bytes, so
     # the free-space check below still leaves room for the database to keep working.
@@ -169,7 +212,12 @@ class LocalBackend:
         writer.finish()
         key = self.key_for(tenant_id, writer.sha256)
         target = self.path_for(key)
-        if target.is_file() and target.stat().st_size == writer.size:
+        # The on-disk size is the PLAINTEXT size only when this write was not encrypted; an
+        # existing committed blob (or this new one) may be encrypted, which adds a fixed header
+        # plus a 16-byte GCM tag per chunk -- expected_size accounts for that either way.
+        from zikomedia import blob_crypto
+        expected_size = blob_crypto.plaintext_size_to_disk_size(writer.size) if writer.encrypted else writer.size
+        if target.is_file() and target.stat().st_size == expected_size:
             writer.abort()
             return key, True
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -204,10 +252,39 @@ class LocalBackend:
         return True
 
     async def read(self, key: str, start: int = 0, end: int | None = None) -> AsyncIterator[bytes]:
-        """Streams bytes start..end (inclusive) in CHUNK-sized pieces, off the event loop."""
+        """Streams PLAINTEXT bytes start..end (inclusive; end=None means 'to EOF'), off the event
+        loop. Transparently decrypts a blob written by an encryption-enabled BlobWriter (detected
+        by its ZMBLB1 header, see zikomedia/blob_crypto.py); a legacy pre-encryption blob streams
+        exactly as before -- callers (web.py::raw(), tests) never need to know which one a given
+        key is."""
         path = self.path_for(key)
         fh = await asyncio.to_thread(open, path, "rb")
         try:
+            from zikomedia import blob_crypto
+            header = await asyncio.to_thread(fh.read, blob_crypto.HEADER_SIZE)
+            if blob_crypto.is_encrypted(header):
+                if self._read_key is None:
+                    raise StorageError("blob is encrypted but no blob encryption key is configured")
+                nonce_prefix = blob_crypto.decode_header(header)
+                chunk_index = start // blob_crypto.CHUNK_SIZE
+                last_chunk = None if end is None else end // blob_crypto.CHUNK_SIZE
+                await asyncio.to_thread(fh.seek, blob_crypto.disk_offset_for_chunk(chunk_index))
+                while last_chunk is None or chunk_index <= last_chunk:
+                    raw = await asyncio.to_thread(fh.read, blob_crypto.CHUNK_SIZE + blob_crypto.TAG_SIZE)
+                    if not raw:
+                        break
+                    plaintext = blob_crypto.decrypt_chunk(self._read_key, nonce_prefix, chunk_index, raw)
+                    chunk_abs_start = chunk_index * blob_crypto.CHUNK_SIZE
+                    lo = max(start, chunk_abs_start) - chunk_abs_start
+                    hi_abs = chunk_abs_start + len(plaintext) - 1
+                    hi = (min(end, hi_abs) if end is not None else hi_abs) - chunk_abs_start
+                    if lo <= hi:
+                        yield plaintext[lo:hi + 1]
+                    chunk_index += 1
+                return
+            # Legacy plaintext (or a file shorter than HEADER_SIZE, definitely not ours either
+            # way): the header bytes just peeked above were actual data, so seek back to the
+            # real start before streaming.
             await asyncio.to_thread(fh.seek, start)
             remaining = None if end is None else end - start + 1
             while remaining is None or remaining > 0:
@@ -244,6 +321,49 @@ class LocalBackend:
 
         Imported lazily so this module (and every test of it) stays usable without aiogram
         installed -- only code that actually delivers a file through a bot needs aiogram.
+
+        An encrypted blob (zikomedia/blob_crypto.py) CANNOT be handed to aiogram as a bare local
+        path (``FSInputFile``) -- that would send Telegram the raw ciphertext. Detected with a
+        cheap peek at the file's own header (same ZMBLB1 magic read() already checks), and
+        streamed back through this backend's own read() -- which already decrypts -- via a small
+        InputFile subclass, so delivery.py needs no encryption-awareness of its own.
         """
+        path = self.path_for(key)
+        if self._peek_is_encrypted(path):
+            return _decrypting_input_file_class()(self, key, filename=name)
         from aiogram.types import FSInputFile
-        return FSInputFile(self.path_for(key), filename=name)
+        return FSInputFile(path, filename=name)
+
+    def _peek_is_encrypted(self, path: Path) -> bool:
+        from zikomedia import blob_crypto
+        try:
+            with open(path, "rb") as fh:
+                header = fh.read(blob_crypto.HEADER_SIZE)
+        except OSError:
+            return False
+        return blob_crypto.is_encrypted(header)
+
+
+_DECRYPTING_INPUT_FILE_CLASS: type | None = None
+
+
+def _decrypting_input_file_class() -> type:
+    """Builds (once, cached) the InputFile subclass that streams a decrypted blob to Telegram.
+    Built lazily -- only once aiogram is actually imported -- so this module keeps working
+    without aiogram installed, same reasoning as telegram_input()'s own lazy import."""
+    global _DECRYPTING_INPUT_FILE_CLASS
+    if _DECRYPTING_INPUT_FILE_CLASS is None:
+        from aiogram.types.input_file import InputFile
+
+        class _DecryptingTelegramInput(InputFile):
+            def __init__(self, backend: "LocalBackend", key: str, filename: str) -> None:
+                super().__init__(filename=filename)
+                self._backend = backend
+                self._key = key
+
+            async def read(self, chunk_size: int) -> AsyncIterator[bytes]:
+                async for chunk in self._backend.read(self._key):
+                    yield chunk
+
+        _DECRYPTING_INPUT_FILE_CLASS = _DecryptingTelegramInput
+    return _DECRYPTING_INPUT_FILE_CLASS

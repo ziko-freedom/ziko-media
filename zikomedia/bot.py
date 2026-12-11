@@ -25,7 +25,7 @@ from zikomedia.delivery import (
     CommentCB, JoinCB, ReactCB, ViewDeleteCB, deliver, links_text, telegram_link, view_panel_keyboard,
     view_panel_text,
 )
-from zikomedia.i18n import t
+from zikomedia.i18n import DEFAULT_LANGUAGE, privacy_text, t
 from zikomedia.ingest import IngestError, extract
 from zikomedia.ratelimit import SlidingWindow
 from zikomedia.store import FileRecord, verify_password
@@ -59,6 +59,24 @@ ERROR_KEYS = {
 class FilesCB(CallbackData, prefix="zf"):
     action: str  # new | ask | del | keep
     file_id: int = 0
+
+
+class DeleteMyDataCB(CallbackData, prefix="zdmd"):
+    action: str  # yes | no
+
+
+async def _collect_uploader_file_ids(store: Any, user_id: int) -> list[int]:
+    """All active file ids this user uploaded to ``store``'s tenant, across every page --
+    list_files() is paginated (default page 50), and a self-service deletion request must
+    reach every one of a user's files, not just the first page."""
+    ids: list[int] = []
+    offset = 0
+    while True:
+        batch, total = await store.list_files(uploader_id=user_id, status="active", limit=200, offset=offset)
+        ids.extend(record.id for record in batch)
+        offset += len(batch)
+        if not batch or offset >= total:
+            return ids
 
 
 def human_size(size: int) -> str:
@@ -97,13 +115,18 @@ async def link_urls(service: Any, bot: Any, tenant_id: int, file: FileRecord, to
     current policy still allows it (web_limit_mb > 0 -- 0 means Telegram-only for everyone,
     even for a file that was stored locally back when a higher limit was in effect), for files
     stored on this server, when the bot has no forced-join channels (checkable only in Telegram)."""
-    me = await bot.me()
     web = None
     tenant = service.for_tenant(tenant_id)
     settings = await tenant.settings()
     if settings.web_limit_mb > 0 and file.web_downloadable and not await tenant.required_channels():
         web = service.link_url(token)
-    return telegram_link(me.username or "", token), web
+    # The bot username cached at startup (same source as web.py), instead of a getMe round trip
+    # per link; bot.me() only as a fallback before that cache is filled.
+    tg_url = service.telegram_url(tenant_id, token)
+    if tg_url is None:
+        me = await bot.me()
+        tg_url = telegram_link(me.username or "", token)
+    return tg_url, web
 
 
 def result_text(service: Any, file: FileRecord, token: str, *, deleted_original: bool, brand: str,
@@ -156,43 +179,73 @@ def create_files_router(provider: Any, *, tenant_id: int, owner_ids: frozenset[i
     # these to be reachable at all times, not conditioned on a product feature being on).
     @router.message(Command("privacy"))
     async def privacy(message: Message) -> None:
-        await message.answer(
-            "\U0001f512 <b>\u062d\u0631\u06cc\u0645 \u062e\u0635\u0648\u0635\u06cc</b>\n\n"
-            "\u0641\u0627\u06cc\u0644\u06cc \u06a9\u0647 \u0628\u0631\u0627\u06cc \u0627\u06cc\u0646 \u0631\u0628\u0627\u062a \u0645\u06cc\u200c\u0641\u0631\u0633\u062a\u06cc\u062f \u0631\u0648\u06cc \u0633\u0631\u0648\u0631 \u0645\u062f\u06cc\u0631 \u0627\u06cc\u0646 \u0631\u0628\u0627\u062a \u0630\u062e\u06cc\u0631\u0647 \u0645\u06cc\u200c\u0634\u0648\u062f \u062a\u0627 \u0644\u06cc\u0646\u06a9 \u062f\u0627\u0646\u0644\u0648\u062f \u0628\u0633\u0627\u0632\u062f. \u0634\u0646\u0627\u0633\u0647\u200c\u06cc "
-            "\u06a9\u0627\u0631\u0628\u0631\u06cc\u200c\u062a\u0644\u06af\u0631\u0627\u0645\u06cc \u0634\u0645\u0627 \u0628\u0631\u0627\u06cc \u0634\u0646\u0627\u0633\u0627\u06cc\u06cc \u0641\u0627\u06cc\u0644 \u0628\u0627 \u0634\u0645\u0627 \u0646\u06af\u0647 \u062f\u0627\u0631\u06cc \u0645\u06cc\u200c\u0634\u0648\u062f. \u0645\u062a\u0646 \u062f\u0627\u0646\u0644\u0648\u062f/\u0631\u0645\u0632 \u0641\u0627\u06cc\u0644\u200c\u0647\u0627 "
-            "\u0631\u0645\u0632\u0646\u06af\u0627\u0631\u06cc \u0645\u06cc\u200c\u0634\u0648\u062f.\n\n"
-            "\u0628\u0631\u0627\u06cc \u062d\u0630\u0641 \u062f\u0627\u062f\u0647\u200c\u0647\u0627\u06cc \u062e\u0648\u062f: /delete_my_data\n"
-            "\u0645\u0633\u0626\u0648\u0644 \u067e\u0631\u062f\u0627\u0632\u0634 \u0627\u06cc\u0646 \u0631\u0628\u0627\u062a: \u0635\u0627\u062d\u0628 \u0631\u0628\u0627\u062a (\u0646\u0647 ZIKO Media \u0628\u0647\u200c\u0639\u0646\u0648\u0627\u0646 \u067e\u0644\u0627\u062a\u0641\u0631\u0645).",
-            parse_mode=ParseMode.HTML)
+        current = provider()
+        lang = (await current.for_tenant(tenant_id).settings()).language if current is not None else DEFAULT_LANGUAGE
+        encrypted = bool(current and current.config.encrypt_blobs)
+        await message.answer(privacy_text(lang, encrypted=encrypted), parse_mode=ParseMode.HTML)
 
     @router.message(Command("terms"))
     async def terms(message: Message) -> None:
-        await message.answer(
-            "\U0001f4dc <b>\u0634\u0631\u0627\u06cc\u0637 \u0627\u0633\u062a\u0641\u0627\u062f\u0647</b>\n\n"
-            "\u0627\u06cc\u0646 \u0631\u0628\u0627\u062a \u0628\u0631\u0627\u06cc \u0630\u062e\u06cc\u0631\u0647\u200c\u0633\u0627\u0632\u06cc \u0648 \u0627\u0634\u062a\u0631\u0627\u06a9\u200c\u06af\u0630\u0627\u0631\u06cc \u0641\u0627\u06cc\u0644 \u0627\u0633\u062a. \u0645\u0633\u0626\u0648\u0644\u06cc\u062a \u0645\u062d\u062a\u0648\u0627\u06cc "
-            "\u0628\u0627\u0631\u06af\u0630\u0627\u0631\u06cc\u200c\u0634\u062f\u0647 \u0628\u0627 \u062e\u0648\u062f \u0634\u0645\u0627\u0633\u062a\u061b \u0627\u0631\u0633\u0627\u0644 \u0645\u062d\u062a\u0648\u0627\u06cc \u063a\u06cc\u0631\u0642\u0627\u0646\u0648\u0646\u06cc \u06cc\u0627 \u0646\u0627\u0642\u0636 \u062d\u0642 \u0646\u0634\u0631 \u0645\u062c\u0627\u0632 \u0646\u06cc\u0633\u062a. "
-            "\u0627\u06af\u0631 \u0641\u0627\u06cc\u0644\u06cc \u0631\u0627 \u0646\u0627\u0645\u0646\u0627\u0633\u0628 \u0645\u06cc\u200c\u0628\u06cc\u0646\u06cc\u062f\u060c \u0627\u0632 \u0644\u06cc\u0646\u06a9 \u062f\u0627\u0646\u0644\u0648\u062f \u0647\u0645\u0627\u0646 \u0641\u0627\u06cc\u0644 \u06af\u0632\u06cc\u0646\u0647\u200c\u06cc \u00ab\U0001f6a9 \u06af\u0632\u0627\u0631\u0634 \u0627\u06cc\u0646 \u0641\u0627\u06cc\u0644\u00bb \u0631\u0627 \u0628\u0632\u0646\u06cc\u062f.\n\n"
-            "\u062e\u062f\u0645\u0627\u062a \u062a\u0644\u06af\u0631\u0627\u0645 \u062a\u0648\u0633\u0637 \u0627\u06cc\u0646 \u0631\u0628\u0627\u062a \u0627\u0631\u0627\u0626\u0647 \u0646\u0645\u06cc\u200c\u0634\u0648\u062f\u061b \u0627\u06cc\u0646 \u06cc\u06a9 \u0627\u0628\u0632\u0627\u0631 \u0645\u0633\u062a\u0642\u0644 \u0633\u0627\u062e\u062a\u0647\u200c\u0634\u062f\u0647 \u0628\u0627 \u0627\u0633\u062a\u0641\u0627\u062f\u0647 \u0627\u0632 Bot API \u062a\u0644\u06af\u0631\u0627\u0645 \u0627\u0633\u062a.",
-            parse_mode=ParseMode.HTML)
+        current = provider()
+        lang = (await current.for_tenant(tenant_id).settings()).language if current is not None else DEFAULT_LANGUAGE
+        await message.answer(t("legal.terms", lang), parse_mode=ParseMode.HTML)
 
     @router.message(Command("paysupport"))
     async def paysupport(message: Message) -> None:
-        await message.answer(
-            "\U0001f4b3 <b>\u067e\u0634\u062a\u06cc\u0628\u0627\u0646\u06cc \u067e\u0631\u062f\u0627\u062e\u062a</b>\n\n"
-            "\u067e\u0631\u062f\u0627\u062e\u062a \u0627\u0631\u062a\u0642\u0627\u06cc \u067e\u0644\u0646 \u062f\u0631 \u0627\u06cc\u0646 \u0631\u0628\u0627\u062a \u0628\u0647\u200c\u0635\u0648\u0631\u062a \u062f\u0633\u062a\u06cc (\u06a9\u0627\u0631\u062a\u200c\u0628\u0647\u200c\u06a9\u0627\u0631\u062a) \u0627\u0646\u062c\u0627\u0645 \u0645\u06cc\u200c\u0634\u0648\u062f \u0648 \u062a\u0648\u0633\u0637 \u0633\u06cc\u0633\u062a\u0645 "
-            "\u067e\u0631\u062f\u0627\u062e\u062a \u062f\u0627\u062e\u0644\u06cc \u062a\u0644\u06af\u0631\u0627\u0645 \u0645\u0628\u0627\u062f\u0644\u0647 \u0646\u0645\u06cc\u200c\u0634\u0648\u062f.\n\n"
-            "\u0628\u0631\u0627\u06cc \u067e\u06cc\u06af\u06cc\u0631\u06cc \u062f\u0631\u0628\u0627\u0631\u0647\u200c\u06cc \u0631\u0633\u06cc\u062f\u06cc \u06a9\u0647 \u0641\u0631\u0633\u062a\u0627\u062f\u0647\u200c\u0627\u06cc\u062f\u060c \u0645\u0633\u062a\u0642\u06cc\u0645 \u0628\u0627 \u0635\u0627\u062d\u0628 \u0631\u0628\u0627\u062a \u062f\u0631 \u0627\u0631\u062a\u0628\u0627\u0637 \u0628\u0627\u0634\u06cc\u062f.",
-            parse_mode=ParseMode.HTML)
+        current = provider()
+        lang = (await current.for_tenant(tenant_id).settings()).language if current is not None else DEFAULT_LANGUAGE
+        # Manual card-to-card is OFF by default (ZM_ENABLE_MANUAL_PAYMENT kill switch, see
+        # config.py::manual_payment_configured): this is now the default/expected state, since
+        # Telegram's Bot Developer Terms of Service require Stars for digital goods, not a
+        # direct bank transfer. No operator-identifying payment detail is shown here either way.
+        manual = bool(current and current.config.manual_payment_configured)
+        await message.answer(t("legal.paysupport.manual" if manual else "legal.paysupport.off", lang),
+                             parse_mode=ParseMode.HTML)
 
     @router.message(Command("delete_my_data"))
     async def delete_my_data(message: Message) -> None:
+        user_id = message.from_user.id if message.from_user else 0
+        current = provider()
+        if current is None:
+            await message.answer(t("bot.service_off", DEFAULT_LANGUAGE))
+            return
+        store = current.for_tenant(tenant_id)
+        lang = (await store.settings()).language
+        file_ids = await _collect_uploader_file_ids(store, user_id)
+        if not file_ids:
+            await message.answer(t("legal.delete_my_data.none", lang))
+            return
         await message.answer(
-            "\U0001f5d1 <b>\u062f\u0631\u062e\u0648\u0627\u0633\u062a \u062d\u0630\u0641 \u062f\u0627\u062f\u0647</b>\n\n"
-            "\u0628\u0631\u0627\u06cc \u062f\u06cc\u062f\u0646 \u0648 \u062d\u0630\u0641 \u062a\u06a9\u200c\u062a\u06a9 \u0641\u0627\u06cc\u0644\u200c\u0647\u0627\u06cc \u062e\u0648\u062f\u060c \u0627\u0632 <code>/files</code> \u0627\u0633\u062a\u0641\u0627\u062f\u0647 \u06a9\u0646\u06cc\u062f \u2014 \u062d\u0630\u0641 \u0647\u0645\u0627\u0646\u200c\u062c\u0627 \u0641\u0648\u0631\u06cc "
-            "\u0627\u0633\u062a \u0648 \u0646\u06cc\u0627\u0632 \u0628\u0647 \u062a\u0623\u06cc\u06cc\u062f \u062a\u0644\u06af\u0631\u0627\u0645\u06cc \u0646\u062f\u0627\u0631\u062f.\n\n"
-            "\u0628\u0631\u0627\u06cc \u062d\u0630\u0641 \u06a9\u0627\u0645\u0644 \u062d\u0633\u0627\u0628 \u062f\u0631 \u0627\u06cc\u0646 \u0631\u0628\u0627\u062a (\u062a\u0645\u0627\u0645 \u0641\u0627\u06cc\u0644\u200c\u0647\u0627\u060c \u0644\u06cc\u0646\u06a9\u200c\u0647\u0627 \u0648 \u0633\u0627\u0628\u0642\u0647\u200c\u06cc \u0627\u0631\u0633\u0627\u0644)\u060c "
-            "\u0628\u0627 \u0635\u0627\u062d\u0628 \u0631\u0628\u0627\u062a \u062f\u0631 \u0627\u0631\u062a\u0628\u0627\u0637 \u0628\u0627\u0634\u06cc\u062f.",
-            parse_mode=ParseMode.HTML)
+            t("legal.delete_my_data.confirm", lang, count=len(file_ids)),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text=t("legal.delete_my_data.yes", lang),
+                                     callback_data=DeleteMyDataCB(action="yes").pack()),
+                InlineKeyboardButton(text=t("legal.delete_my_data.no", lang),
+                                     callback_data=DeleteMyDataCB(action="no").pack()),
+            ]]))
+
+    @router.callback_query(DeleteMyDataCB.filter())
+    async def on_delete_my_data(callback: CallbackQuery, callback_data: DeleteMyDataCB, bot: Any) -> None:
+        user_id = callback.from_user.id
+        message = callback.message if isinstance(callback.message, Message) else None
+        current = provider()
+        if current is None:
+            await _answer(callback, t("bot.service_off", DEFAULT_LANGUAGE), alert=True)
+            return
+        store = current.for_tenant(tenant_id)
+        lang = (await store.settings()).language
+        if callback_data.action != "yes":
+            await _answer(callback, t("bot.cancelled", lang))
+            if message is not None:
+                await _edit(bot, message, t("bot.cancelled", lang))
+            return
+        file_ids = await _collect_uploader_file_ids(store, user_id)
+        if file_ids:
+            await current.delete_files(store, file_ids, actor=f"user:{user_id}")
+        done_text = t("legal.delete_my_data.done", lang, count=len(file_ids))
+        await _answer(callback, done_text)
+        if message is not None:
+            await _edit(bot, message, done_text)
 
     class _Live:
         """Attribute access to the service that is running right now."""

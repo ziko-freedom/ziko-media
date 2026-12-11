@@ -47,6 +47,7 @@ _CATALOG: dict[str, dict[str, str]] = {
         "state.exhausted": "🚫 سقف دانلود این لینک پر شده است.",
         "state.suspended": "⏸ این سرویس موقتاً غیرفعال است.",
         "state.banned": "⛔️ دسترسی شما به این ربات مسدود شده است.",
+        "state.held": "⏸ این فایل موقتاً در حال بررسی است.",
         "delivery.join_button": "📢 عضویت در {title}",
         "delivery.joined_button": "✅ عضو شدم",
         # zikomedia.master: pre-connect screens shown before a specific bot is picked
@@ -218,6 +219,35 @@ _CATALOG: dict[str, dict[str, str]] = {
         "setup.plan_new.format_error": "❌ فرمت اشتباه است. دقیقاً ۴ مقدار با <code>|</code> جدا کنید یا /cancel.",
         "setup.plan_new.value_error": "❌ قیمت، سهمیه و مدت باید عدد صحیح و نامنفی باشند. دوباره بفرستید یا /cancel.",
         "setup.plan_limits.format_error": "❌ دو عدد صحیح و نامنفی با <code>|</code> جدا بفرستید یا /cancel.",
+        # legal commands (bot.py): /privacy, /terms, /paysupport, /delete_my_data
+        "legal.privacy": "🔒 <b>حریم خصوصی</b>\n\n"
+            "فایلی که برای این ربات می‌فرستید روی سرور مدیر این ربات ذخیره می‌شود تا لینک دانلود بسازد. "
+            "شناسه‌ی کاربری تلگرام شما برای شناسایی فایل با شما نگه‌داری می‌شود. رمز لینک دانلود با scrypt هش "
+            "می‌شود (برگشت‌ناپذیر است). {storage}\n\n"
+            "نظراتی که درباره‌ی فایل‌ها می‌فرستید و سابقه‌ی فعالیت (دانلودها، رسیدهای پرداخت) در گزارش‌های "
+            "این ربات ثبت می‌ماند.\n\n"
+            "برای حذف فایل‌های خود: /delete_my_data\n"
+            "مسئول پردازش این ربات: صاحب ربات (نه ZIKO Media به‌عنوان پلاتفرم).",
+        "legal.privacy.storage.encrypted": "فایل‌های تازه روی سرور رمزنگاری‌شده (AES-256-GCM) ذخیره می‌شوند.",
+        "legal.privacy.storage.plain": "فایل‌ها روی سرور بدون رمزنگاری ذخیره می‌شوند.",
+        "legal.terms": "📜 <b>شرایط استفاده</b>\n\n"
+            "این ربات برای ذخیره‌سازی و اشتراک‌گذاری فایل است. مسئولیت محتوای بارگذاری‌شده با خود شماست؛ "
+            "ارسال محتوای غیرقانونی یا ناقض حق نشر مجاز نیست. اگر فایلی را نامناسب می‌بینید، از لینک دانلود "
+            "همان فایل گزینه‌ی «🚩 گزارش این فایل» را بزنید.\n\n"
+            "خدمات تلگرام توسط این ربات ارائه نمی‌شود؛ این یک ابزار مستقل ساخته‌شده با استفاده از Bot API تلگرام است.",
+        "legal.paysupport.manual": "💳 <b>پشتیبانی پرداخت</b>\n\n"
+            "پرداخت ارتقای پلن در این ربات به‌صورت دستی (کارت‌به‌کارت) انجام می‌شود و توسط سیستم پرداخت داخلی "
+            "تلگرام مبادله نمی‌شود.\n\n"
+            "برای پیگیری درباره‌ی رسیدی که فرستاده‌اید، مستقیم با صاحب ربات در ارتباط باشید.",
+        "legal.paysupport.off": "💳 <b>پشتیبانی پرداخت</b>\n\n"
+            "این ربات در حال حاضر هیچ روش پرداخت فعالی ندارد.\n\n"
+            "برای سوالات درباره صورت‌حساب، مستقیم با صاحب ربات در ارتباط باشید.",
+        "legal.delete_my_data.none": "📭 هیچ فایلی در این ربات به نام شما ثبت نشده است؛ چیزی برای حذف نیست.",
+        "legal.delete_my_data.confirm": "⚠️ شما {count} فایل فعال در این ربات دارید. با تأیید، همه‌ی آن‌ها حذف و "
+            "لینک‌هایشان از کار می‌افتند. سابقه‌ی فعالیت (دانلودها، نظرات، رسیدها) نزد صاحب ربات می‌ماند. ادامه می‌دهید؟",
+        "legal.delete_my_data.yes": "✅ بله، حذف کن",
+        "legal.delete_my_data.no": "✖️ انصراف",
+        "legal.delete_my_data.done": "🗑 {count} فایل و لینک‌هایشان حذف شد.",
     },
     "en": {
         "error.too_large": "❌ File is larger than allowed (max {limit_mb} MB).",
@@ -244,6 +274,7 @@ _CATALOG: dict[str, dict[str, str]] = {
         "state.exhausted": "🚫 This link's download limit has been reached.",
         "state.suspended": "⏸ This service is temporarily disabled.",
         "state.banned": "⛔️ Your access to this bot has been blocked.",
+        "state.held": "⏸ This file is temporarily unavailable while it is reviewed.",
         "delivery.join_button": "📢 Join {title}",
         "delivery.joined_button": "✅ I joined",
         "master.welcome": "Welcome to <b>ZIKO Media</b> 👋\n\nHere you can build your own upload bot in a few minutes 👇\n\n➕ <b>Create new bot</b> — set up a bot in 3 steps\n🤖 <b>My bots</b> — manage and see stats for your bots\n📖 <b>Help</b> — step-by-step guide\n\n⚠️ <b>Please read before creating a bot:</b>\n• You are responsible for your bot's files and content.\n• Protect your bot token and never share it with anyone.",
@@ -402,8 +433,46 @@ _CATALOG: dict[str, dict[str, str]] = {
         "setup.plan_new.format_error": "❌ Wrong format. Send exactly 4 values separated by <code>|</code>, or /cancel.",
         "setup.plan_new.value_error": "❌ Price, quota and duration must be valid, non-negative numbers. Send it again or /cancel.",
         "setup.plan_limits.format_error": "❌ Send two valid, non-negative numbers separated by <code>|</code>, or /cancel.",
+        # legal commands (bot.py): /privacy, /terms, /paysupport, /delete_my_data
+        "legal.privacy": "🔒 <b>Privacy</b>\n\n"
+            "Files you send to this bot are stored on the bot owner's server to generate a download "
+            "link. Your Telegram user ID is kept to identify your files. The download-link password is "
+            "hashed with scrypt (irreversible). {storage}\n\n"
+            "Comments you send about files and activity records (downloads, payment receipts) stay in "
+            "this bot's logs.\n\n"
+            "To delete your files: /delete_my_data\n"
+            "Processor of this bot: the bot owner (not ZIKO Media as a platform).",
+        "legal.privacy.storage.encrypted": "New files are stored encrypted on the server (AES-256-GCM).",
+        "legal.privacy.storage.plain": "Files are stored on the server without encryption.",
+        "legal.terms": "📜 <b>Terms of use</b>\n\n"
+            "This bot is for storing and sharing files. You are responsible for the content you upload; "
+            "sending illegal or copyright-infringing content is not allowed. If you see an inappropriate "
+            "file, use the \"🚩 Report this file\" option on that file's download link.\n\n"
+            "Telegram's services are not provided by this bot; it is an independent tool built using "
+            "Telegram's Bot API.",
+        "legal.paysupport.manual": "💳 <b>Payment support</b>\n\n"
+            "Plan upgrade payment in this bot is currently handled manually (card-to-card) and is not "
+            "processed through Telegram's own payment system.\n\n"
+            "For billing follow-up, contact the bot owner directly.",
+        "legal.paysupport.off": "💳 <b>Payment support</b>\n\n"
+            "This bot currently has no active payment method.\n\n"
+            "For billing questions, contact the bot owner directly.",
+        "legal.delete_my_data.none": "📭 No file in this bot is registered under your name; there is nothing to delete.",
+        "legal.delete_my_data.confirm": "⚠️ You have {count} active file(s) in this bot. Confirming deletes all of "
+            "them and stops their links working. Activity records (downloads, comments, receipts) stay with "
+            "the bot owner. Continue?",
+        "legal.delete_my_data.yes": "✅ Yes, delete",
+        "legal.delete_my_data.no": "✖️ Cancel",
+        "legal.delete_my_data.done": "🗑 {count} file(s) and their links were deleted.",
     },
 }
+
+
+def privacy_text(lang: str = DEFAULT_LANGUAGE, *, encrypted: bool) -> str:
+    """``legal.privacy`` with the storage sentence matching how THIS server stores files
+    (ZM_ENCRYPT_BLOBS) -- a fixed sentence was wrong for one of the two settings (F-11b)."""
+    storage = t("legal.privacy.storage.encrypted" if encrypted else "legal.privacy.storage.plain", lang)
+    return t("legal.privacy", lang, storage=storage)
 
 
 def t(key: str, lang: str = DEFAULT_LANGUAGE, **kwargs: object) -> str:

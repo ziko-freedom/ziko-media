@@ -195,3 +195,147 @@ def test_pre_update_backup_is_findable_outside_the_normal_rotation(tmp_path: Pat
     pre = cli.pre_update_backup(values)
     assert pre is not None and pre.is_file()
     assert cli.latest_pre_update_backup() == pre
+
+
+def test_declining_the_backup_key_confirmation_saves_nothing(tmp_path: Path, monkeypatch: object) -> None:
+    """Regression for the 1.6.0 key-loss bug: if the operator does not confirm having saved the
+    private key, the public key must NOT end up on disk either -- otherwise a later run reuses
+    that orphaned public key silently and the private key (shown only that one time) is gone for
+    good. See zikomedia/cli.py::ensure_backup_keypair."""
+    backup_dir = tmp_path / "backups"
+    monkeypatch.setattr(cli, "BACKUP_DIR", backup_dir)  # type: ignore[attr-defined]
+    monkeypatch.setattr(cli, "BACKUP_PUBLIC_KEY", backup_dir / "backup-public-key.pem")  # type: ignore[attr-defined]
+
+    class _DecliningMenu:
+        def confirm(self, prompt: str) -> bool:
+            return False
+
+    result = cli.ensure_backup_keypair(_DecliningMenu())  # type: ignore[arg-type]
+    assert result is None
+    assert not cli.BACKUP_PUBLIC_KEY.exists()  # type: ignore[attr-defined]
+
+
+def test_confirming_the_backup_key_saves_the_public_key_once(tmp_path: Path, monkeypatch: object) -> None:
+    backup_dir = tmp_path / "backups"
+    monkeypatch.setattr(cli, "BACKUP_DIR", backup_dir)  # type: ignore[attr-defined]
+    monkeypatch.setattr(cli, "BACKUP_PUBLIC_KEY", backup_dir / "backup-public-key.pem")  # type: ignore[attr-defined]
+
+    class _ConfirmingMenu:
+        def confirm(self, prompt: str) -> bool:
+            return True
+
+    public_pem = cli.ensure_backup_keypair(_ConfirmingMenu())  # type: ignore[arg-type]
+    assert public_pem is not None
+    assert cli.BACKUP_PUBLIC_KEY.is_file()  # type: ignore[attr-defined]
+    # A second call (key already on disk) returns the same bytes without asking again.
+    assert cli.ensure_backup_keypair(_ConfirmingMenu()) == public_pem  # type: ignore[arg-type]
+
+
+class _ConfirmingMenu:
+    def confirm(self, prompt: str) -> bool:
+        return True
+
+
+def test_export_encrypted_backup_returns_both_paths_and_leaves_plaintext_in_place(
+        tmp_path: Path, monkeypatch: object) -> None:
+    """Regression: export_encrypted_backup used to return only the .enc path, so the CLI menu
+    could not tell the operator that the plaintext backup it was built from -- holding the same
+    secrets -- is still sitting on disk (not deleted; Rollback needs it)."""
+    backup_dir = tmp_path / "backups"
+    monkeypatch.setattr(cli, "BACKUP_DIR", backup_dir)  # type: ignore[attr-defined]
+    monkeypatch.setattr(cli, "BACKUP_PUBLIC_KEY", backup_dir / "backup-public-key.pem")  # type: ignore[attr-defined]
+    live = tmp_path / "live"
+    _write(live / "notes.txt", b"v1")
+    values = {"ZM_DATA_DIR": str(live)}
+
+    result = cli.export_encrypted_backup(_ConfirmingMenu(), values)  # type: ignore[arg-type]
+    assert result is not None
+    encrypted, plaintext = result
+    assert encrypted.name == plaintext.name + ".enc"
+    assert encrypted.is_file() and plaintext.is_file()  # plaintext is NOT deleted
+
+
+def test_backup_rotation_also_sweeps_old_encrypted_exports(tmp_path: Path, monkeypatch: object) -> None:
+    """Regression for finding #2 of the 1.6.0 review: the rotation glob only matched the plain
+    ``.tar.gz`` suffix, so ``.enc`` exports -- each one a copy of every secret in the plaintext
+    backup -- accumulated forever instead of being rotated out with their plaintext siblings."""
+    backup_dir = tmp_path / "backups"
+    monkeypatch.setattr(cli, "BACKUP_DIR", backup_dir)  # type: ignore[attr-defined]
+    monkeypatch.setattr(cli, "BACKUP_KEEP", 2)  # type: ignore[attr-defined]
+    live = tmp_path / "live"
+    _write(live / "notes.txt", b"v1")
+    values = {"ZM_DATA_DIR": str(live)}
+
+    made: list[Path] = []
+    for _ in range(4):
+        target = cli.backup_now(values)
+        assert target is not None
+        enc = target.with_name(f"{target.name}.enc")
+        enc.write_bytes(b"fake-encrypted-bytes")  # stand-in; only the glob/rotation is under test
+        made.append(enc)
+
+    remaining_plain = sorted(backup_dir.glob("ziko-media-*.tar.gz"))
+    remaining_enc = sorted(backup_dir.glob("ziko-media-*.tar.gz.enc"))
+    assert len(remaining_plain) + len(remaining_enc) <= 2  # BACKUP_KEEP, combined across both
+
+
+def test_decrypt_backup_cli_command_round_trips_an_export(tmp_path: Path) -> None:
+    """The decrypt-backup subcommand (added in 1.6.1) is the first actual way to run
+    backup_crypto.py::decrypt_file -- in 1.6.0 that function existed but nothing ever called it,
+    and the only documented path was a hand-typed Python snippet in docs/ARCHITECTURE.md."""
+    from zikomedia.backup_crypto import encrypt_file, generate_keypair
+    private_pem, public_pem = generate_keypair()
+    key_file = tmp_path / "backup-private-key.pem"
+    key_file.write_bytes(private_pem)
+    plain = tmp_path / "ziko-media-20261205T000000Z.tar.gz"
+    plain.write_bytes(b"not actually a tar, just bytes for this test")
+    enc = tmp_path / "ziko-media-20261205T000000Z.tar.gz.enc"
+    encrypt_file(plain, enc, public_pem)
+
+    out = tmp_path / "decrypted.tar.gz"
+    code = cli.main(["decrypt-backup", "--in", str(enc), "--key", str(key_file), "--out", str(out)])
+    assert code == 0
+    assert out.read_bytes() == plain.read_bytes()
+
+
+def test_rollback_restores_data_then_rolls_code_back_with_the_recorded_commit(
+        tmp_path: Path, monkeypatch: object) -> None:
+    """F-03 of the 1.6.1 audit: Rollback restored the data and restarted the NEWER code, which
+    simply migrated it forward again. Now: stop, restore data, put back the pre-update commit
+    (the backup predates it), then hand over to install.sh --rollback -- never a start between."""
+    monkeypatch.setattr(cli, "BACKUP_DIR", tmp_path / "backups")  # type: ignore[attr-defined]
+    live = tmp_path / "live"
+    _write(live / "notes.txt", b"before-update")
+    values = {"ZM_DATA_DIR": str(live)}
+    archive = cli.pre_update_backup(values)
+    assert archive is not None
+    _write(live / "notes.txt", b"after-update")
+    _write(live / cli.PRE_UPDATE_COMMIT, b"0123456789abcdef0123456789abcdef01234567\n")
+    events: list[str] = []
+    monkeypatch.setattr(cli, "restart_service", lambda action="restart": events.append(action) or 0)  # type: ignore[attr-defined]
+    monkeypatch.setattr(cli.subprocess, "call", lambda argv: events.append(" ".join(argv[-1:])) or 0)  # type: ignore[attr-defined]
+    assert cli.rollback_code_and_data(values, archive) == 0
+    assert events == ["stop", "--rollback"]  # no start/restart of the newer code in between
+    assert (live / "notes.txt").read_bytes() == b"before-update"
+    assert (live / cli.PRE_UPDATE_COMMIT).read_text().strip() == "0123456789abcdef0123456789abcdef01234567"
+
+
+def test_pre_update_backups_are_bounded(tmp_path: Path, monkeypatch: object) -> None:
+    """Every Update used to add one more full data copy outside any rotation, forever."""
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    monkeypatch.setattr(cli, "BACKUP_DIR", backup_dir)  # type: ignore[attr-defined]
+    for i in range(cli.PRE_UPDATE_KEEP + 2):
+        (backup_dir / f"pre-update-ziko-media-20260101T00000{i}Z.tar.gz").write_bytes(b"x")
+    live = tmp_path / "live"
+    _write(live / "notes.txt", b"v1")
+    newest = cli.pre_update_backup({"ZM_DATA_DIR": str(live)})
+    kept = sorted(backup_dir.glob("pre-update-ziko-media-*.tar.gz"))
+    assert len(kept) == cli.PRE_UPDATE_KEEP and kept[-1] == newest
+
+
+def test_cli_main_reads_the_env_before_running_a_command(monkeypatch: object) -> None:
+    """A truncated `values = read_env()` line in main() made every root command crash."""
+    import inspect
+    src = inspect.getsource(cli.main)
+    assert "    values = read_env()\n" in src
