@@ -37,3 +37,20 @@ def _build_recording_session() -> Any:
             return True
 
     return RecordingSession()
+
+
+# A failed test can leave an aiosqlite thread alive, so Python never exits after reporting.
+_exit_status = 0
+
+
+def pytest_sessionfinish(session: Any, exitstatus: int) -> None:
+    global _exit_status
+    _exit_status = int(exitstatus)
+
+
+def pytest_unconfigure(config: Any) -> None:
+    import os
+    import sys
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(_exit_status)
