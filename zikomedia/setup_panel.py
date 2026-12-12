@@ -175,8 +175,7 @@ def create_setup_router(controller: Any) -> Router:
         ]
         if url:
             rows.append([button(i18n.t("setup.btn_check", lang), "check")])
-        if running:
-            rows.append([button(i18n.t("setup.btn_web_panel", lang), "panel")])
+        # 1.6.6 (owner decision, step 1 of removing the web panel): no web-panel entry in the bot.
         if running:
             rows.append([button(i18n.t("setup.btn_plans", lang), "plans"),
                         button(i18n.t("setup.btn_receipts", lang), "receipts")])

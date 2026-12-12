@@ -204,3 +204,15 @@ def test_the_daily_backup_timer_is_shipped_installed_and_removed() -> None:
     assert "enable --quiet --now ziko-media-backup.timer" in install
     uninstall = (ROOT / "scripts" / "uninstall.sh").read_text(encoding="utf-8")
     assert "ziko-media-backup.timer" in uninstall
+
+
+def test_the_bots_no_longer_advertise_the_web_panel() -> None:
+    """1.6.6 (owner decision): no web-panel button in the master bot's settings, no /panel in any
+    command menu, no /panel hints in bot messages. The typed /panel command is kept for now: it
+    is the only way to review abuse reports and edit link limits until Telegram equivalents
+    exist (step 2), after which the panel code itself is removed (step 3)."""
+    src = {p.name: p.read_text(encoding="utf-8") for p in (ROOT / "zikomedia").glob("*.py")}
+    assert '"setup.btn_web_panel", lang), "panel")' not in src["setup_panel.py"]
+    assert 'command="panel"' not in src["main.py"] and 'command="panel"' not in src["runner.py"]
+    for name in ("bot.py", "child.py"):
+        assert ": /panel" not in src[name], name

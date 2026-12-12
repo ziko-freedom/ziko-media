@@ -113,7 +113,6 @@ class ChildManager:
                 await bot.set_my_commands([
                     BotCommand(command="start", description="راهنما"),
                     BotCommand(command="files", description="فایلها و لینکهای دانلود"),
-                    BotCommand(command="panel", description="ورود به پنل وب"),
                     # Telegram's Bot Developer Terms of Service require these to be reachable
                     # (see zikomedia/bot.py::create_files_router's legal commands); 1.6.0 added
                     # the handlers but never registered them here, so they stayed invisible in

@@ -505,7 +505,6 @@ def create_files_router(provider: Any, *, tenant_id: int, owner_ids: frozenset[i
                 InlineKeyboardButton(text=f"🔁 لینک #{r.id}", callback_data=FilesCB(action="new", file_id=r.id).pack()),
                 InlineKeyboardButton(text=f"🗑 #{r.id}", callback_data=FilesCB(action="ask", file_id=r.id).pack()),
             ])
-        lines += ["", "مدیریت کامل (جست‌وجو، رمز، محدودیت دانلود): /panel"]
         await message.answer("\n".join(lines), parse_mode=ParseMode.HTML,
                              reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 

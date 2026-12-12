@@ -134,7 +134,7 @@ def create_child_router(*, bot_id: int, owner_id: int, controller: Any) -> Route
             lines += ["", f"🗂 <b>آخرین فایلها</b> ({total:,}):"]
             lines += [f"#{r.id} · {html.escape(r.name[:40])} · {human_size(r.size)} · ⬇️ {r.downloads}"
                       for r in recent]
-        lines += ["", "مدیریت کامل فایلها و لینکها: /files و پنل وب: /panel"]
+        lines += ["", "مدیریت فایلها و لینکها: /files"]
         return "\n".join(lines)
 
     # ---------------------------------------------------------------- everyone
@@ -181,8 +181,6 @@ def create_child_router(*, bot_id: int, owner_id: int, controller: Any) -> Route
             f"📤 آپلود: {'همه کاربران' if s_.upload_policy == 'everyone' else 'فقط مالک'}\n"
             f"🧹 حذف پیام اصلی: {'بله' if s_.delete_original else 'خیر'}\n"
             + (f"👤 سهمیه‌ی هر کاربر: {size_label(s_.per_user_quota_mb)}\n" if s_.upload_policy == "everyone" else "")
-            + "\n"
-            "رمز و سقف دانلود هر لینک، کاربران و آمار کامل: /panel"
         )
         rows = [
             [sbtn(f"🔒 عضویت اجباری ({len(channels)})", "channels")],

@@ -71,7 +71,6 @@ async def run() -> None:
                     BotCommand(command="start", description="منوی اصلی"),
                     BotCommand(command="files_setup", description="تنظیمات فایل و لینک"),
                     BotCommand(command="files", description="فایلها و لینکها"),
-                    BotCommand(command="panel", description="پنل وب"),
                     BotCommand(command="connect_bot", description="اتصال ربات فایل"),
                     BotCommand(command="privacy", description="حریم خصوصی"),
                     BotCommand(command="terms", description="شرایط استفاده"),
