@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+from datetime import timedelta
 from typing import Any
 
 from aiogram import F, Router
@@ -28,7 +29,7 @@ from zikomedia.delivery import (
 from zikomedia.i18n import DEFAULT_LANGUAGE, privacy_text, t
 from zikomedia.ingest import IngestError, extract
 from zikomedia.ratelimit import SlidingWindow
-from zikomedia.store import FileRecord, verify_password
+from zikomedia.store import FileRecord, iso, verify_password
 
 TOKEN_PATTERN = r"^[A-Za-z0-9_-]{20,64}$"
 
@@ -36,6 +37,10 @@ TOKEN_PATTERN = r"^[A-Za-z0-9_-]{20,64}$"
 class Delivery(StatesGroup):
     password = State()
     comment = State()
+
+
+class LinkSetup(StatesGroup):
+    password = State()  # 1.7.0: owner/uploader types the password of a new link
 
 logger = logging.getLogger("zikomedia.bot")
 
@@ -59,6 +64,48 @@ ERROR_KEYS = {
 class FilesCB(CallbackData, prefix="zf"):
     action: str  # new | ask | del | keep
     file_id: int = 0
+
+
+class LinkCB(CallbackData, prefix="zl"):
+    """1.7.0 per-file menu in Telegram (replaces /panel/files/<id> for links).
+    action: menu | mk (days, limit) | pw | links | rv (link_id) | exp (days) | stats"""
+    action: str
+    file_id: int
+    days: int = 0
+    limit: int = 0
+    link_id: int = 0
+
+
+class ReportCB(CallbackData, prefix="zr"):
+    """1.7.0 abuse reports in Telegram (replaces /panel/reports). action: page | an ACTIONS item."""
+    action: str
+    report_id: int = 0
+    page: int = 0
+
+
+REPORTS_PAGE = 5
+LINK_DAYS = (1, 7, 30)
+LINK_LIMITS = (1, 10, 100)
+FILE_EXPIRY_DAYS = (7, 30, 0)  # 0 = never
+
+
+def file_menu_keyboard(file_id: int, *, is_owner: bool) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=f"⏳ لینک {n} روزه", callback_data=LinkCB(action="mk", file_id=file_id, days=n).pack())
+         for n in LINK_DAYS],
+        [InlineKeyboardButton(text=f"🔢 سقف {n} دانلود",
+                              callback_data=LinkCB(action="mk", file_id=file_id, limit=n).pack())
+         for n in LINK_LIMITS],
+        [InlineKeyboardButton(text="🔒 لینک با رمز", callback_data=LinkCB(action="pw", file_id=file_id).pack()),
+         InlineKeyboardButton(text="📋 لینک‌ها و ابطال", callback_data=LinkCB(action="links", file_id=file_id).pack())],
+        [InlineKeyboardButton(text="📊 آمار", callback_data=LinkCB(action="stats", file_id=file_id).pack()),
+         InlineKeyboardButton(text="🗑 حذف فایل", callback_data=FilesCB(action="ask", file_id=file_id).pack())],
+    ]
+    if is_owner:
+        rows.insert(3, [InlineKeyboardButton(
+            text="📅 انقضای فایل: " + (f"{n} روز" if n else "بدون انقضا"),
+            callback_data=LinkCB(action="exp", file_id=file_id, days=n).pack()) for n in FILE_EXPIRY_DAYS])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 class DeleteMyDataCB(CallbackData, prefix="zdmd"):
@@ -164,6 +211,8 @@ def result_keyboard(service: Any, file_id: int, token: str, *, tg_url: str = "",
         InlineKeyboardButton(text="🔁 لینک جدید", callback_data=FilesCB(action="new", file_id=file_id).pack()),
         InlineKeyboardButton(text="🗑 حذف فایل", callback_data=FilesCB(action="ask", file_id=file_id).pack()),
     ])
+    rows.append([InlineKeyboardButton(text="⚙️ مدیریت لینک (رمز، انقضا، سقف، ابطال)",
+                                      callback_data=LinkCB(action="menu", file_id=file_id).pack())])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -498,11 +547,14 @@ def create_files_router(provider: Any, *, tenant_id: int, owner_ids: frozenset[i
         if not records:
             await message.answer("📭 هنوز فایلی ذخیره نشده است. یک فایل بفرستید تا لینک بگیرید.")
             return
-        lines = [f"🗂 آخرین فایل‌ها ({len(records)} از {total}):", ""]
+        lines = [f"🗂 آخرین فایل‌ها ({len(records)} از {total}):",
+                 "⚙️ = مدیریت لینک (رمز، انقضا، سقف دانلود، ابطال، آمار)"
+                 + ("\n🚩 گزارش‌های تخلف: /reports · مسدودکردن: /ban شناسه" if user_id in owner_ids else ""), ""]
         rows = []
         for r in records:
             lines.append(f"#{r.id} · {html.escape(r.name[:60])} · {human_size(r.size)} · ⬇️ {r.downloads}")
             rows.append([
+                InlineKeyboardButton(text=f"⚙️ #{r.id}", callback_data=LinkCB(action="menu", file_id=r.id).pack()),
                 InlineKeyboardButton(text=f"🔁 لینک #{r.id}", callback_data=FilesCB(action="new", file_id=r.id).pack()),
                 InlineKeyboardButton(text=f"🗑 #{r.id}", callback_data=FilesCB(action="ask", file_id=r.id).pack()),
             ])
@@ -558,6 +610,216 @@ def create_files_router(provider: Any, *, tenant_id: int, owner_ids: frozenset[i
             await _answer(callback, "لغو شد.")
             if message is not None:
                 await _edit(bot, message, "✖️ حذف لغو شد.")
+
+    # ------------------------------------------------------------ 1.7.0: links in Telegram
+    async def _send_new_link(message: Message | None, bot: Any, record: FileRecord, user_id: int, *,
+                             days: int | None = None, limit: int | None = None,
+                             password: str | None = None) -> str:
+        try:
+            link, token = await files().create_link(record.id, created_by=user_id, expires_days=days,
+                                                    max_downloads=limit, password=password,
+                                                    actor=f"tg:{user_id}")
+        except ValueError as exc:
+            return f"خطا: {exc}"
+        if message is not None:
+            tg_url, web_url = await link_urls(service, bot, tenant_id, record, token)
+            parts = []
+            if link.expires_at:
+                parts.append("⏳ تا " + link.expires_at.replace("T", " ").removesuffix("Z") + " UTC")
+            if link.max_downloads:
+                parts.append(f"🔢 حداکثر {link.max_downloads} دانلود")
+            if link.has_password:
+                parts.append("🔒 با رمز")
+            await message.answer(f"🔗 لینک #{link.id} برای <b>{html.escape(record.name)}</b>"
+                                 + (" (" + "، ".join(parts) + ")" if parts else "") + ":\n\n"
+                                 + links_text(tg_url=tg_url, web_url=web_url),
+                                 parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        return "لینک ساخته شد."
+
+    @router.callback_query(LinkCB.filter(), uploader)
+    async def on_link_menu(callback: CallbackQuery, callback_data: LinkCB, state: FSMContext, bot: Any) -> None:
+        user_id = callback.from_user.id
+        # Authorisation in the handler, not by hiding buttons: a forged callback for a file the
+        # user may not manage (other uploader, other tenant, deleted) gets the same "not found".
+        record = await may_manage(user_id, callback_data.file_id)
+        if record is None:
+            await _answer(callback, "این فایل وجود ندارد یا حذف شده است.", alert=True)
+            return
+        is_owner = user_id in owner_ids
+        message = callback.message if isinstance(callback.message, Message) else None
+        action = callback_data.action
+        if action == "menu":
+            await _answer(callback)
+            if message is not None:
+                expiry = (record.expires_at.replace("T", " ").removesuffix("Z") + " UTC"
+                          if record.expires_at else "بدون انقضا")
+                await message.answer(
+                    f"⚙️ <b>{html.escape(record.name)}</b> (#{record.id})\n📦 {human_size(record.size)} · "
+                    f"⬇️ {record.downloads} · ⏳ {expiry}\n\nیک گزینه را انتخاب کنید:",
+                    parse_mode=ParseMode.HTML, reply_markup=file_menu_keyboard(record.id, is_owner=is_owner))
+        elif action == "mk":
+            days = callback_data.days if callback_data.days in LINK_DAYS else None
+            limit = callback_data.limit if callback_data.limit in LINK_LIMITS else None
+            await _answer(callback, await _send_new_link(message, bot, record, user_id, days=days, limit=limit))
+        elif action == "pw":
+            await state.set_state(LinkSetup.password)
+            await state.update_data(file_id=record.id)
+            await _answer(callback)
+            if message is not None:
+                await message.answer("🔒 رمز لینک را بفرستید (۴ تا ۱۲۸ کاراکتر). پیام شما بلافاصله حذف می‌شود.\n"
+                                     "برای انصراف: /cancel", reply_markup=ForceReply(selective=True))
+        elif action == "links":
+            await _answer(callback)
+            active = await files().list_links(file_id=record.id, active_only=True, limit=10)
+            if message is not None:
+                if not active:
+                    await message.answer("📭 این فایل لینک فعالی ندارد.")
+                    return
+                lines = [f"📋 لینک‌های فعال #{record.id}:"]
+                rows = []
+                for link, _name in active:
+                    info = [f"⬇️ {link.downloads}" + (f"/{link.max_downloads}" if link.max_downloads else "")]
+                    if link.expires_at:
+                        info.append("⏳ " + link.expires_at[:10])
+                    if link.has_password:
+                        info.append("🔒")
+                    lines.append(f"#{link.id} · " + " · ".join(info))
+                    rows.append([InlineKeyboardButton(
+                        text=f"⛔ ابطال لینک #{link.id}",
+                        callback_data=LinkCB(action="rv", file_id=record.id, link_id=link.id).pack())])
+                await message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        elif action == "rv":
+            link = await files().get_link(callback_data.link_id)
+            # The link must belong to THIS (already authorised) file, not just to this tenant.
+            ok = link is not None and link.file_id == record.id and await files().revoke_link(
+                link.id, actor=f"tg:{user_id}")
+            await _answer(callback, "لینک باطل شد." if ok else "لینک پیدا نشد یا قبلاً باطل شده بود.")
+            if ok and message is not None:
+                await _edit(bot, message, f"⛔ لینک #{callback_data.link_id} باطل شد و دیگر کار نمی‌کند.")
+        elif action == "exp":
+            if not is_owner or callback_data.days not in FILE_EXPIRY_DAYS:
+                await _answer(callback, "این کار فقط برای مالک ربات است.", alert=True)
+                return
+            value = min(callback_data.days, service.config.max_expiry_days)
+            expires = iso(service.store.clock() + timedelta(days=value)) if value > 0 else None
+            ok = await files().set_file_expiry(record.id, expires, actor=f"tg:{user_id}")
+            await _answer(callback, ("انقضای فایل: " + (f"{value} روز دیگر" if value else "بدون انقضا"))
+                          if ok else "فایل پیدا نشد.")
+        elif action == "stats":
+            await _answer(callback)
+            links = await files().list_links(file_id=record.id, limit=1000)
+            active = sum(1 for link, _ in links if link.revoked_at is None)
+            likes, dislikes = await files().reaction_counts(record.id)
+            if message is not None:
+                await message.answer(f"📊 #{record.id}: ⬇️ {record.downloads} دانلود · 🔗 {len(links)} لینک "
+                                     f"({active} فعال) · 👍 {likes} · 👎 {dislikes}")
+        else:
+            await _answer(callback, "درخواست نامعتبر بود.", alert=True)
+
+    @router.message(StateFilter(LinkSetup.password), F.text)
+    async def on_link_password(message: Message, state: FSMContext, bot: Any) -> None:
+        user_id = message.from_user.id  # type: ignore[union-attr]
+        text = message.text or ""
+        data = await state.get_data()
+        await state.clear()
+        try:
+            await message.delete()  # the password must not stay in the chat
+        except (TelegramBadRequest, TelegramForbiddenError):
+            pass
+        if text.strip() == "/cancel":
+            await message.answer("✖️ لغو شد.")
+            return
+        record = await may_manage(user_id, int(data.get("file_id", 0)))
+        if record is None:
+            await message.answer("این فایل وجود ندارد یا حذف شده است.")
+            return
+        result = await _send_new_link(message, bot, record, user_id, password=text)
+        if result.startswith("خطا"):
+            await message.answer("⚠️ رمز باید ۴ تا ۱۲۸ کاراکتر باشد. دوباره از منوی فایل امتحان کنید.")
+
+    # ------------------------------------------------------------ 1.7.0: reports + users (owners)
+    async def _reports_view(page: int) -> tuple[str, InlineKeyboardMarkup | None]:
+        store = service.store
+        total = await store.count_pending_reports(tenant_id=tenant_id)
+        if total == 0:
+            return "✅ هیچ گزارش تخلف در انتظاری وجود ندارد.", None
+        pages = (total + REPORTS_PAGE - 1) // REPORTS_PAGE
+        page = max(0, min(page, pages - 1))
+        reports = await store.list_pending_reports(tenant_id=tenant_id, limit=REPORTS_PAGE,
+                                                   offset=page * REPORTS_PAGE)
+        lines = [f"🚩 گزارش‌های در انتظار: {total} (صفحه {page + 1} از {pages})", ""]
+        rows: list[list[InlineKeyboardButton]] = []
+        for r in reports:
+            name = html.escape((r.file_name or f"#{r.file_id}")[:50])
+            lines.append(f"<b>#{r.id}</b> · فایل #{r.file_id} {name}{' · ⏸ متوقف' if r.file_held else ''}\n"
+                         f"   دلیل: {html.escape(r.reason[:40])}"
+                         + (f" — {html.escape(r.detail[:120])}" if r.detail else ""))
+            rows.append([
+                InlineKeyboardButton(text=f"✅ #{r.id}", callback_data=ReportCB(action="resolve", report_id=r.id).pack()),
+                InlineKeyboardButton(text="✖️ رد", callback_data=ReportCB(action="dismiss", report_id=r.id).pack()),
+                InlineKeyboardButton(text="⛔ لینک", callback_data=ReportCB(action="disable_link", report_id=r.id).pack()),
+            ])
+            rows.append([
+                InlineKeyboardButton(text="🗑 حذف فایل", callback_data=ReportCB(action="ask_delete", report_id=r.id).pack()),
+                InlineKeyboardButton(text="♻️ آزادسازی فایل", callback_data=ReportCB(action="release", report_id=r.id).pack()),
+            ])
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton(text="◀️ قبلی", callback_data=ReportCB(action="page", page=page - 1).pack()))
+        if page < pages - 1:
+            nav.append(InlineKeyboardButton(text="بعدی ▶️", callback_data=ReportCB(action="page", page=page + 1).pack()))
+        if nav:
+            rows.append(nav)
+        return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+    @router.message(Command("reports"), owner)
+    async def reports(message: Message) -> None:
+        text, markup = await _reports_view(0)
+        await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+    @router.callback_query(ReportCB.filter())
+    async def on_report(callback: CallbackQuery, callback_data: ReportCB, bot: Any) -> None:
+        user_id = callback.from_user.id
+        if user_id not in owner_ids or provider() is None:  # checked here, not only by hiding /reports
+            await _answer(callback, "این کار فقط برای مالک ربات است.", alert=True)
+            return
+        message = callback.message if isinstance(callback.message, Message) else None
+        action = callback_data.action
+        if action == "page":
+            await _answer(callback)
+        elif action == "ask_delete":
+            await _answer(callback)
+            if message is not None:
+                await message.answer(f"🗑 فایل گزارش #{callback_data.report_id} و همه‌ی لینک‌هایش حذف شود؟",
+                                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                         InlineKeyboardButton(text="✅ بله، حذف کن", callback_data=ReportCB(
+                                             action="delete_file", report_id=callback_data.report_id).pack()),
+                                         InlineKeyboardButton(text="✖️ انصراف", callback_data=ReportCB(
+                                             action="page").pack())]]))
+            return
+        else:
+            from zikomedia.moderation import apply_report_action
+            result = await apply_report_action(service, tenant_id=tenant_id, report_id=callback_data.report_id,
+                                               action=action, user_id=user_id)
+            await _answer(callback, result)
+        if message is not None:
+            text, markup = await _reports_view(callback_data.page)
+            await _edit(bot, message, text, markup)
+
+    @router.message(Command("ban", "unban"), owner)
+    async def ban(message: Message, command: CommandObject) -> None:
+        user_id = message.from_user.id  # type: ignore[union-attr]
+        arg = (command.args or "").strip()
+        banned = command.command == "ban"
+        if not arg.isdigit() or not 0 < int(arg) < 2**63:
+            await message.answer(f"استفاده: /{command.command} <شناسه‌ی عددی کاربر>")
+            return
+        target = int(arg)
+        if target in owner_ids:
+            await message.answer("⚠️ مالک ربات را نمی‌توان مسدود کرد.")
+            return
+        await files().set_banned(target, banned, actor=f"tg:{user_id}")
+        await message.answer(f"⛔ کاربر {target} مسدود شد." if banned else f"✅ کاربر {target} آزاد شد.")
 
     return router
 
