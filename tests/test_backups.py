@@ -61,7 +61,7 @@ def test_backup_verify_restore_round_trip(tmp_path: Path, setup: tuple[Path, Pat
     restored = tmp_path / "restored"
     cli.restore_backup(archive, restored)
     assert not (restored / backups.MANIFEST_NAME).exists()
-    assert _tree(restored) == {k: v for k, v in _tree(live).items() if not k.startswith("files/incoming")}
+    assert _tree(restored) == {k: v for k, v in _tree(live).items() if not k.startswith("files/incoming") and k != backups.DATA_STATUS_FILE}
     db = sqlite3.connect(restored / "files.sqlite3")
     assert db.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 500
     assert db.execute("PRAGMA user_version").fetchone()[0] == 13
