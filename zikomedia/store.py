@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
 import logging
@@ -383,6 +384,27 @@ class FileStore:
     async def initialize(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         conn = await aiosqlite.connect(str(self.path), isolation_level=None)
+        try:
+            await self._open(conn)
+        except BaseException:
+            # L-01 (1.6.5): a failed open/migration (e.g. "schema vN is newer than this release")
+            # must not leave either connection behind -- aiosqlite's worker thread is non-daemon,
+            # so a forgotten one keeps the process alive. Close both, then re-raise unchanged.
+            await self._close_quietly()
+            if self._conn is None:  # the write connection was not stored yet
+                with contextlib.suppress(Exception):
+                    await conn.close()
+            raise
+
+    async def _close_quietly(self) -> None:
+        for name in ("_read_conn", "_conn"):
+            conn = getattr(self, name)
+            setattr(self, name, None)
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    await conn.close()
+
+    async def _open(self, conn: aiosqlite.Connection) -> None:
         os.chmod(self.path, 0o600)
         conn.row_factory = aiosqlite.Row
         await conn.execute("PRAGMA journal_mode=WAL")

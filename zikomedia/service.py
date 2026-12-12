@@ -355,6 +355,15 @@ class FilesController:
                 logger.critical("ZIKO Media: %s", self.last_error)
                 await service.close()
                 return False, self.last_error
+            except BaseException:
+                # L-02 (1.6.5): any other start failure (a database error, cancellation, ...)
+                # used to leave the half-started service -- its database connections and HTTP
+                # runner -- behind. Close it, then let the error propagate exactly as before.
+                try:
+                    await service.close()
+                except Exception:
+                    logger.exception("Closing a service that failed to start also failed")
+                raise
             self._service = service
             return True, None
 

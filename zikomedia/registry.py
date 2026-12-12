@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -67,6 +68,17 @@ class BotRegistry:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._fernet = Fernet(load_or_create_key(self.key_path))
         conn = await aiosqlite.connect(str(self.path), isolation_level=None)
+        try:
+            await self._prepare(conn)
+        except BaseException:
+            # Same as FileStore (L-01, 1.6.5): never leave a connection (and its non-daemon worker
+            # thread) behind when the database cannot be opened or upgraded.
+            with contextlib.suppress(Exception):
+                await conn.close()
+            raise
+        self._conn = conn
+
+    async def _prepare(self, conn: aiosqlite.Connection) -> None:
         os.chmod(self.path, 0o600)
         conn.row_factory = aiosqlite.Row
         await conn.execute("PRAGMA journal_mode=WAL")
@@ -89,7 +101,6 @@ class BotRegistry:
             await conn.execute(
                 "ALTER TABLE bots ADD COLUMN locked_by_admin INTEGER NOT NULL DEFAULT 0 "
                 "CHECK (locked_by_admin IN (0, 1))")
-        self._conn = conn
 
     async def close(self) -> None:
         if self._conn is not None:
