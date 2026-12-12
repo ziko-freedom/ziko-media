@@ -44,33 +44,7 @@ jobs:
           for f in install.sh scripts/uninstall.sh scripts/publish-and-update.sh; do bash -n "$f"; done
           shellcheck --severity=error install.sh scripts/uninstall.sh scripts/publish-and-update.sh
       - name: Tests
-        run: python -m pytest -q -ra
-
-  # B-05 stage E (1.6.5): the same suite WITHOUT conftest.py's os._exit(), three times per Python
-  # version. A hang at interpreter exit fails within 5 minutes instead of being masked. Does not
-  # replace the "test" job above; os._exit() is only removed (stage G) once this is green 3x.
-  test-no-forced-exit:
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.12", "3.13", "3.14"]
-        run: [1, 2, 3]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: requirements-dev.txt
-      - name: Install dependencies
-        run: python -m pip install --disable-pip-version-check --upgrade -r requirements-dev.txt
-      - name: Tests without os._exit (must exit on their own)
-        env:
-          ZM_NO_FORCED_EXIT: "1"
+        # B-05: os._exit() is gone; a hang at interpreter exit must fail here within 5 minutes.
         run: timeout -k 15 300 python -m pytest -q -ra
 
   audit:

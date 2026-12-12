@@ -181,3 +181,11 @@ def test_the_1_6_4_bridge_only_reads_the_1_7_0_formats() -> None:
         assert "INSERT INTO jobs" not in text and "INSERT INTO deletion_requests" not in text, path
     keystore_src = (ROOT / "zikomedia" / "keystore.py").read_text(encoding="utf-8")
     assert "mode=ro" in keystore_src and ".encrypt(" not in keystore_src
+
+
+def test_the_suite_has_no_forced_exit() -> None:
+    """B-05 (1.6.5): os._exit() in conftest.py hid leaked aiosqlite threads; it must not return."""
+    conftest = (ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
+    assert "os._exit(" not in conftest
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "timeout -k 15 300 python -m pytest" in ci

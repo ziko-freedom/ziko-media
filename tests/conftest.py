@@ -39,25 +39,12 @@ def _build_recording_session() -> Any:
     return RecordingSession()
 
 
-# A failed test can leave an aiosqlite thread alive, so Python never exits after reporting.
-_exit_status = 0
-
-
-def pytest_sessionfinish(session: Any, exitstatus: int) -> None:
-    global _exit_status
-    _exit_status = int(exitstatus)
-
-
-def pytest_unconfigure(config: Any) -> None:
-    import os
-    import sys
-    # B-05 stage E (1.6.5): ZM_NO_FORCED_EXIT=1 lets pytest end normally, so the CI "shadow" job
-    # can prove the suite exits on its own. Kept until stage G; the default is unchanged.
-    if os.environ.get("ZM_NO_FORCED_EXIT") == "1":
-        return
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(_exit_status)
+# B-05 (fixed in 1.6.5): a failed test used to leave an aiosqlite connection open, and its
+# non-daemon worker thread kept Python alive after the report; 1.6.3 hid that with a forced os._exit call.
+# Fixed at the root in tests/zm_resources.py (every connection a test leaves open is closed in
+# teardown; a PASSING test that leaks errors). The forced exit was removed in 1.6.5 stage G after the
+# suite exited on its own 9/9 times without it (CI run 48939840919). A future hang now shows up
+# as CI's 5-minute pytest timeout instead of being masked.
 
 
 # B-05 resource measurement + deterministic cleanup lives in tests/zm_resources.py (also loadable
