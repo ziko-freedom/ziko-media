@@ -118,7 +118,8 @@ async def link_urls(service: Any, bot: Any, tenant_id: int, file: FileRecord, to
     web = None
     tenant = service.for_tenant(tenant_id)
     settings = await tenant.settings()
-    if settings.web_limit_mb > 0 and file.web_downloadable and not await tenant.required_channels():
+    if (service.config.web_links and settings.web_limit_mb > 0 and file.web_downloadable
+            and not await tenant.required_channels()):
         web = service.link_url(token)
     # The bot username cached at startup (same source as web.py), instead of a getMe round trip
     # per link; bot.me() only as a fallback before that cache is filled.
@@ -140,7 +141,7 @@ def result_text(service: Any, file: FileRecord, token: str, *, deleted_original:
         f"🗂 نوع: <code>{html.escape(file.mime)}</code>",
         f"⏳ انقضا: {expiry}",
         "",
-        links_text(tg_url=tg_url or service.link_url(token), web_url=web_url),
+        links_text(tg_url=tg_url, web_url=web_url),
     ]
     if file.storage == "telegram":
         lines += ["", "📦 این فایل بزرگ است و فقط داخل تلگرام تحویل داده می‌شود (بدون محدودیت حجم)."]

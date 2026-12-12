@@ -216,3 +216,9 @@ def test_the_bots_no_longer_advertise_the_web_panel() -> None:
     assert 'command="panel"' not in src["main.py"] and 'command="panel"' not in src["runner.py"]
     for name in ("bot.py", "child.py"):
         assert ": /panel" not in src[name], name
+
+
+def test_no_automatic_caddy_detection() -> None:
+    """1.6.7 (owner decision): the CLI no longer looks for Caddy containers via docker."""
+    cli_src = (ROOT / "zikomedia" / "cli.py").read_text(encoding="utf-8")
+    assert "docker_gateway" not in cli_src and "caddy" not in cli_src.lower()

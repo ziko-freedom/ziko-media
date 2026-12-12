@@ -49,7 +49,7 @@ def collect(values: Mapping[str, str], data_dir: Path) -> dict[str, object]:
     except FilesConfigError as exc:
         return {"enabled": False, "error": str(exc)}
     report: dict[str, object] = {
-        "enabled": config.enabled, "public_url": config.public_url,
+        "enabled": config.enabled, "public_url": config.public_url, "web_links": config.web_links_reason,
         "bind": f"{config.bind_host}:{config.bind_port}", "storage_dir": str(config.storage_dir),
         "backend": config.backend, "max_file_mb": config.max_file_mb,
         "default_expiry_days": config.default_expiry_days, "tenant_quota_mb": config.tenant_quota_mb,
@@ -127,7 +127,7 @@ def cmd_status(values: Mapping[str, str], data_dir: Path, *, as_json: bool = Fal
         return 1 if report.get("error") or _keys_broken(report) else 0
     print("Files service")
     print(f"  enabled           {'yes' if report.get('enabled') else 'no (turn it on in the master bot: /files_setup)'}")
-    for key in ("public_url", "bind", "backend", "storage_dir", "max_file_mb", "default_expiry_days",
+    for key in ("public_url", "web_links", "bind", "backend", "storage_dir", "max_file_mb", "default_expiry_days",
                 "tenant_quota_mb"):
         if key in report:
             print(f"  {key:<18}{report[key]}")

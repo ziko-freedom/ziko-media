@@ -97,6 +97,22 @@ class FilesConfig:
         return self.public_url.startswith("https://")
 
     @property
+    def web_links(self) -> bool:
+        """W-01 (1.6.7): browser download links are given out only for a public https address.
+        The default ZM_PUBLIC_URL (http://127.0.0.1:8095) is unreachable for anyone else, so it
+        used to produce broken "direct download" links; Telegram delivery is unaffected."""
+        return self.telegram_url_buttons
+
+    @property
+    def web_links_reason(self) -> str:
+        if self.web_links:
+            return "on"
+        host = (urlsplit(self.public_url).hostname or "").lower()
+        if host in {"localhost", "127.0.0.1", "::1"}:
+            return "off: ZM_PUBLIC_URL is not set to a public address (Telegram delivery only)"
+        return "off: ZM_PUBLIC_URL must start with https:// (Telegram delivery only)"
+
+    @property
     def telegram_url_buttons(self) -> bool:
         """Telegram rejects inline URL buttons that point to localhost."""
         host = (urlsplit(self.public_url).hostname or "").lower()

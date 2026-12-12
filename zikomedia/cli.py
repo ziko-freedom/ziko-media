@@ -323,23 +323,6 @@ def https_check(url: str, timeout: float = 8.0) -> tuple[bool, str]:
         return False, str(getattr(exc, "reason", exc))[:80]
 
 
-def docker_gateway() -> str | None:
-    """Gateway of a Docker network that has a Caddy container (reverse proxy on this host)."""
-    if shutil.which("docker") is None:
-        return None
-    try:
-        names = run(["docker", "ps", "--format", "{{.Names}}"]).stdout.split()
-        caddy = next((n for n in names if "caddy" in n.lower()), None)
-        if caddy is None:
-            return None
-        nets = json.loads(run(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", caddy]).stdout)
-        for net in nets:
-            info = json.loads(run(["docker", "network", "inspect", net, "-f", "{{json .IPAM.Config}}"]).stdout)
-            for cfg in info or []:
-                if cfg.get("Gateway") and cfg.get("Subnet"):
-                    return f"{cfg['Gateway']}|{cfg['Subnet']}|{caddy}"
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
     return None
 
 
@@ -619,7 +602,6 @@ def server_menu(menu: Menu) -> None:
             f"Log level                        {values.get('ZM_LOG_LEVEL', 'INFO')}",
             f"Listen address                   {values.get('ZM_BIND', '127.0.0.1:8095')}",
             f"Trusted proxy networks           {values.get('ZM_TRUSTED_PROXIES', '127.0.0.1/32')}",
-            "Connect to a Caddy container on this server (auto-detect)",
             "Replace the master bot token",
             f"Local Bot API server (web links up to 2000 MB)   "
             f"{green('on') if values.get('ZM_BOT_API_URL') else dim('off')}",
@@ -669,18 +651,6 @@ def server_menu(menu: Menu) -> None:
                 continue
             change["ZM_TRUSTED_PROXIES"] = ",".join(nets)
         elif choice == 5:
-            found = docker_gateway()
-            if found is None:
-                warn("no running Caddy container found; set 'Listen address' for a proxy on the host")
-                menu.pause()
-                continue
-            gateway, subnet, caddy = found.split("|")
-            note(f"Caddy container {bold(caddy)}: gateway {gateway}, network {subnet}")
-            if not menu.confirm(f"Listen on {gateway}:8095 and trust {subnet}?"):
-                continue
-            change.update(ZM_BIND=f"{gateway}:8095", ZM_TRUSTED_PROXIES=subnet)
-            note(f"In that Caddyfile:  <your-domain> {{ reverse_proxy {gateway}:8095 }}")
-        elif choice == 6:
             if replace_token(menu):
                 restart_service()
             menu.pause()
@@ -1145,7 +1115,7 @@ MAIN_ITEMS = (
     "Connectivity check     internet, Telegram, public domain",
     "Files settings         on/off, domain, size, expiry, quota",
     "Child bots             list, enable, disable",
-    "Server settings        admins, limits, listen address, Caddy, token",
+    "Server settings        admins, limits, listen address, token",
     "Logs                   live service log",
     "Service                restart, stop, start",
     "Backup now             /var/backups/ziko-media",
