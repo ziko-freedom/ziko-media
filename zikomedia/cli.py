@@ -9,12 +9,14 @@ same panel file, so the Telegram panel and this CLI always show the same values.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -840,52 +842,45 @@ def service_menu(menu: Menu) -> None:
     menu.pause()
 
 
-BACKUP_KEEP = 14  # oldest archives beyond this count are deleted after a successful backup
+BACKUP_KEEP = 7  # verified daily archives kept (1.6.5-c: 7, was 14); see zikomedia/backups.py
 PRE_UPDATE_KEEP = 3  # pre-update backups (Rollback) kept beyond the normal rotation
-BACKUP_EXCLUDE_DIRS = {"bot-api"}  # the local Bot API's own file cache: large and re-creatable
 
 
-def backup_now(values: dict[str, str]) -> Path | None:
-    source = data_dir(values)
-    if not source.is_dir():
-        fail(f"{source} does not exist")
-        return None
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    target = BACKUP_DIR / f"ziko-media-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.tar.gz"
-    import sqlite3
-    staging = BACKUP_DIR / ".staging"
-    shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir(mode=0o700)
+def backup_now(values: dict[str, str], *, scheduled: bool = False) -> Path | None:
+    """Atomic, verified backup (zikomedia/backups.py). The oldest regular archives are rotated
+    out only AFTER the new one verified -- a failed backup never costs a good one. A backup that
+    fails verification is kept as failed-<name> for inspection and is never rotated or restored
+    by default. Encrypted exports (*.enc) are never deleted automatically (1.6.5 decision)."""
+    from zikomedia import backups
     try:
-        for db in source.glob("*.sqlite3"):  # consistent snapshots of live databases
-            src = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)
-            dst = sqlite3.connect(staging / db.name)
-            src.backup(dst)
-            dst.close()
-            src.close()
-        with tarfile.open(target, "w:gz") as tar:
-            for item in sorted(source.iterdir()):
-                if item.suffix == ".sqlite3" or item.name.endswith(("-wal", "-shm")):
-                    continue
-                if item.name in BACKUP_EXCLUDE_DIRS:
-                    continue
-                tar.add(item, arcname=item.name)
-            for snap in sorted(staging.iterdir()):
-                tar.add(snap, arcname=snap.name)
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
-    os.chmod(target, 0o600)
-    # The trailing "*" also matches "<name>.tar.gz.enc" (see export_encrypted_backup): without
-    # it, an .enc file never has this suffix exactly and this loop would never see it, so .enc
-    # exports built up forever while the loop kept rotating only their plaintext siblings (fixed
-    # in 1.6.1 -- this was finding #2 of the 1.6.0 review). "pre-update-*" backups do not match
-    # this pattern (it has no leading wildcard) and are intentionally never rotated by this loop.
-    for old_backup in sorted(BACKUP_DIR.glob("ziko-media-*.tar.gz*"))[:-BACKUP_KEEP]:
-        try:
-            old_backup.unlink()
-        except OSError:
-            pass
-    return target
+        with backups.lock(BACKUP_DIR):
+            try:
+                target = backups.create(data_dir(values), BACKUP_DIR, version=__version__)
+            except backups.BackupError as exc:
+                backups.write_state(BACKUP_DIR, state="failed", stage="create", error=str(exc)[:300])
+                fail(f"backup failed: {exc}")
+                return None
+            try:
+                report = backups.verify(target)
+            except backups.BackupVerifyError as exc:
+                bad = target.with_name(f"failed-{target.name}")
+                os.replace(target, bad)
+                with contextlib.suppress(FileNotFoundError):
+                    os.replace(target.with_name(target.name + ".sha256"), bad.with_name(bad.name + ".sha256"))
+                backups.write_state(BACKUP_DIR, state="failed", stage="verify", archive=bad.name,
+                                    error=str(exc)[:300])
+                fail(f"backup verification failed, kept as {bad.name}: {exc}")
+                return None
+            removed = backups.rotate(BACKUP_DIR, BACKUP_KEEP)
+            backups.write_state(BACKUP_DIR, state="ok", archive=target.name, size=target.stat().st_size,
+                                verified=True, files=report["files"], rotated=len(removed),
+                                scheduled=scheduled)
+            return target
+    except backups.BackupLocked:
+        if scheduled:
+            backups.write_state(BACKUP_DIR, state="skipped_locked")
+        fail("another backup is already running; try again in a minute")
+        return None
 
 
 def pre_update_backup(values: dict[str, str]) -> Path | None:
@@ -899,15 +894,43 @@ def pre_update_backup(values: dict[str, str]) -> Path | None:
         os.link(target, pre_update)  # same bytes, no second copy on disk (same directory)
     except OSError:
         shutil.copy2(target, pre_update)
+    sidecar = target.with_name(target.name + ".sha256")
+    if sidecar.is_file():  # so `ziko-media backup verify` can check the whole-file checksum too
+        from zikomedia import backups
+        backups.write_sidecar(pre_update, sidecar.read_text(encoding="ascii").split()[0])
     # Kept outside the 14-slot rotation, but no longer forever (1.6.2): every update used to add
     # one more full copy of the data, until the disk filled up. The newest few are enough to
     # roll back the last update or two.
     for old in sorted(BACKUP_DIR.glob("pre-update-ziko-media-*.tar.gz"))[:-PRE_UPDATE_KEEP]:
-        try:
-            old.unlink()
-        except OSError:
-            pass
+        for path in (old, old.with_name(old.name + ".sha256")):
+            with contextlib.suppress(OSError):
+                path.unlink()
     return pre_update
+
+
+def cmd_backup_verify(file: str | None, *, as_json: bool = False) -> int:
+    """`ziko-media backup verify FILE`: read-only; exit 0 = verified, 1 = failed, 2 = usage."""
+    from zikomedia import backups
+    if not file:
+        print("usage: ziko-media backup verify FILE", file=sys.stderr)
+        return 2
+    path = Path(file)
+    if not path.is_absolute() and not path.exists():
+        path = BACKUP_DIR / file  # allow just the archive name
+    try:
+        report = backups.verify(path)
+    except backups.BackupVerifyError as exc:
+        if as_json:
+            print(json.dumps({"state": "failed", "archive": path.name, "error": str(exc)}))
+        else:
+            fail(f"{path.name}: {exc}")
+        return 1
+    if as_json:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        dbs = ", ".join(f"{k} v{v['user_version']}" for k, v in report["databases"].items())
+        done(f"{report['archive']}: OK ({report['files']} files, {dbs}; whole-file sha256 {report['sidecar']})")
+    return 0
 
 
 def latest_pre_update_backup() -> Path | None:
@@ -993,7 +1016,9 @@ def restore_backup(archive: Path, target_dir: Path) -> None:
             resolved = (target_dir / member.name).resolve()
             if not resolved.is_relative_to(root):
                 raise StorageRestoreError(f"refusing to extract unsafe archive member: {member.name}")
-        tar.extractall(target_dir, filter="data")  # noqa: S202 - members already validated above
+        from zikomedia.backups import MANIFEST_NAME
+        members = [m for m in tar.getmembers() if m.name != MANIFEST_NAME]  # metadata, not data
+        tar.extractall(target_dir, members=members, filter="data")  # noqa: S202 - validated above
 
 
 class StorageRestoreError(RuntimeError):
@@ -1013,6 +1038,13 @@ def restore_backup_over_live_data(values: dict[str, str], archive: Path) -> Path
         shutil.move(str(target), str(safety))
     try:
         restore_backup(archive, target)
+        if safety is not None:
+            # B-06 (1.6.5): the restored directory is created by root (the CLI runs as root), so
+            # without this the service user could no longer open its own data directory.
+            st = safety.stat()
+            os.chmod(target, stat.S_IMODE(st.st_mode))
+            with contextlib.suppress(PermissionError):
+                os.chown(target, st.st_uid, st.st_gid)
     except BaseException:
         if safety is not None:
             shutil.rmtree(target, ignore_errors=True)
@@ -1211,7 +1243,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     logs.add_argument("-f", "--follow", action="store_true")
     logs.add_argument("-n", "--lines", type=int, default=200)
     sub.add_parser("restart", help="restart the service")
-    sub.add_parser("backup", help="back up data to /var/backups/ziko-media")
+    backup = sub.add_parser("backup", help="verified backup to /var/backups/ziko-media; "
+                                           "'backup verify FILE' re-checks an archive (read-only)")
+    backup.add_argument("action", nargs="?", choices=["verify"], help="verify an existing archive")
+    backup.add_argument("file", nargs="?", metavar="FILE", help="archive to verify")
+    backup.add_argument("--scheduled", action="store_true", help="run by the systemd timer")
+    backup.add_argument("--json", action="store_true", help="machine-readable verify result")
     sub.add_parser("update", help="update to the latest code (keeps settings and data)")
     rollback = sub.add_parser("rollback", help="undo the last update: code AND data from just before it")
     rollback.add_argument("--yes", action="store_true", help="required: confirms the rollback")
@@ -1267,7 +1304,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "restart":
         return restart_service()
     if args.command == "backup":
-        target = backup_now(values)
+        if args.action == "verify":
+            return cmd_backup_verify(args.file, as_json=args.json)
+        target = backup_now(values, scheduled=args.scheduled)
         if target:
             print(target)
         return 0 if target else 1

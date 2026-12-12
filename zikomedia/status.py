@@ -102,6 +102,10 @@ def backup_summary(backup_dir: Path, *, now: float | None = None) -> dict[str, o
                                and p.name.endswith(".tar.gz"))
     report["encrypted_exports"] = sum(1 for p in entries if p.name.endswith(".tar.gz.enc"))
     report["total_bytes"] = sum(p.stat().st_size for p in entries if ".tar.gz" in p.name)
+    from zikomedia.backups import read_state
+    last = read_state(backup_dir)
+    if last is not None:  # outcome of the last run (1.6.5-c): ok / failed / skipped_locked
+        report["last_run"] = {k: last.get(k) for k in ("state", "at", "stage", "error", "verified")}
     if regular:
         latest = max(regular, key=lambda p: p.stat().st_mtime)
         age = max(0.0, (now - latest.stat().st_mtime) / 3600)
@@ -153,6 +157,10 @@ def cmd_status(values: Mapping[str, str], data_dir: Path, *, as_json: bool = Fal
         print(f"  latest            {backups['latest']} ({backups['latest_age_hours']} h ago){note}")
         print(f"  count             {backups['regular']} regular, {backups['pre_update']} pre-update, "
               f"{backups['encrypted_exports']} encrypted export(s), {_size(int(backups['total_bytes']))}")
+    last = backups.get("last_run")
+    if isinstance(last, dict):
+        detail = "" if last.get("state") == "ok" else f" ({last.get('stage') or ''}: {last.get('error') or ''})"
+        print(f"  last run          {str(last.get('state')).upper()} at {last.get('at')}{detail}")
     if report.get("error"):
         print(f"  error             {report['error']}")
         return 1

@@ -195,3 +195,26 @@ rollback from 1.7.0 to 1.6.4 keeps everything readable:
   Decoded in the store's row readers; a missing or destroyed key raises an error, never shows
   ciphertext. Known limit: file-name search and name sorting do not see inside encrypted names.
 * Migration 13: empty `jobs`, `deletion_requests` and `key_refs` tables (no key material).
+
+
+## Backups (1.6.5-c, `zikomedia/backups.py`)
+
+`sudo ziko-media backup` (also the menu, the pre-update backup and, from 1.6.5-c2, the daily timer):
+
+1. one writer at a time (`flock` on `/var/backups/ziko-media/.lock`; a second run is refused);
+2. leftovers of a crashed run (`.*.partial`, `.staging-*`) are removed;
+3. refuses to start unless the worst case (no compression) leaves 1 GB free;
+4. databases as SQLite backup-API snapshots, each `PRAGMA integrity_check`ed (failure = no backup);
+   `files/incoming` (half-received uploads) and `bot-api` are never archived;
+5. archive written as `.<name>.partial`, fsynced, renamed, plus `<name>.sha256`; it contains
+   `.ziko-backup-manifest.json` (sha256 and size of every file, schema of every database) --
+   no user file names (blobs are named by content hash) and no secrets of its own;
+6. `verify` re-checks the archive alone (whole-file sha256, every member against the manifest,
+   no unsafe/extra/missing members, each database opened and integrity-checked, schema not newer
+   than this release); an archive that fails is renamed `failed-<name>` and never rotated;
+7. only then are regular archives beyond the newest 7 rotated out. `pre-update-*` (3 kept) and
+   `*.enc` exports (never deleted automatically) are separate.
+
+`sudo ziko-media backup verify FILE [--json]` is read-only (exit 0 ok, 1 failed, 2 usage).
+The outcome of the last run is in `last-backup.json` and shown by `ziko-media status`.
+Still true until 1.7.0: every backup contains `bot-tokens.key` and `files-secret.key`.

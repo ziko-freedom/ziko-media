@@ -255,28 +255,27 @@ def test_export_encrypted_backup_returns_both_paths_and_leaves_plaintext_in_plac
     assert encrypted.is_file() and plaintext.is_file()  # plaintext is NOT deleted
 
 
-def test_backup_rotation_also_sweeps_old_encrypted_exports(tmp_path: Path, monkeypatch: object) -> None:
-    """Regression for finding #2 of the 1.6.0 review: the rotation glob only matched the plain
-    ``.tar.gz`` suffix, so ``.enc`` exports -- each one a copy of every secret in the plaintext
-    backup -- accumulated forever instead of being rotated out with their plaintext siblings."""
+def test_rotation_keeps_the_newest_verified_backups_and_never_deletes_encrypted_exports(
+        tmp_path: Path, monkeypatch: object) -> None:
+    """1.6.5-c: BACKUP_KEEP regular archives (with their .sha256) are kept; *.enc exports are the
+    operator's to delete (decision of 2026-12-12; until 1.6.4 they were rotated out too)."""
     backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
     monkeypatch.setattr(cli, "BACKUP_DIR", backup_dir)  # type: ignore[attr-defined]
-    monkeypatch.setattr(cli, "BACKUP_KEEP", 2)  # type: ignore[attr-defined]
+    for i in range(cli.BACKUP_KEEP + 2):
+        old = backup_dir / f"ziko-media-20260101T00000{i}Z.tar.gz"
+        old.write_bytes(b"old")
+        old.with_name(old.name + ".sha256").write_text("x  y\n")
+        old.with_name(old.name + ".enc").write_bytes(b"enc")
     live = tmp_path / "live"
     _write(live / "notes.txt", b"v1")
-    values = {"ZM_DATA_DIR": str(live)}
-
-    made: list[Path] = []
-    for _ in range(4):
-        target = cli.backup_now(values)
-        assert target is not None
-        enc = target.with_name(f"{target.name}.enc")
-        enc.write_bytes(b"fake-encrypted-bytes")  # stand-in; only the glob/rotation is under test
-        made.append(enc)
-
-    remaining_plain = sorted(backup_dir.glob("ziko-media-*.tar.gz"))
-    remaining_enc = sorted(backup_dir.glob("ziko-media-*.tar.gz.enc"))
-    assert len(remaining_plain) + len(remaining_enc) <= 2  # BACKUP_KEEP, combined across both
+    newest = cli.backup_now({"ZM_DATA_DIR": str(live)})
+    assert newest is not None
+    regular = sorted(backup_dir.glob("ziko-media-*.tar.gz"))
+    assert len(regular) == cli.BACKUP_KEEP and regular[-1] == newest
+    sidecars = {p.name.removesuffix(".sha256") for p in backup_dir.glob("ziko-media-*.tar.gz.sha256")}
+    assert sidecars == {p.name for p in regular}
+    assert len(list(backup_dir.glob("*.tar.gz.enc"))) == cli.BACKUP_KEEP + 2  # untouched
 
 
 def test_decrypt_backup_cli_command_round_trips_an_export(tmp_path: Path) -> None:
