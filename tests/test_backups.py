@@ -245,3 +245,23 @@ def test_status_shows_the_last_run(setup: tuple[Path, Path, dict[str, str]],
     capsys.readouterr()
     status.cmd_status({}, backup_dir.parent, backup_dir=backup_dir)
     assert "last run          OK" in capsys.readouterr().out
+
+
+def test_the_outcome_is_published_for_the_service_and_not_archived(
+        setup: tuple[Path, Path, dict[str, str]], monkeypatch: pytest.MonkeyPatch) -> None:
+    """1.6.5-c2: the backup dir is root-only, so the outcome is also written into the data dir
+    (backup-status.json) for the running service's alert. A failed run keeps last_ok_at."""
+    live, _dir, values = setup
+    first = cli.backup_now(values)
+    assert first is not None
+    published = json.loads((live / backups.DATA_STATUS_FILE).read_text(encoding="utf-8"))
+    assert published["state"] == "ok" and published["last_ok_at"] == published["at"]
+    second = cli.backup_now(values)
+    assert second is not None
+    with tarfile.open(second) as tar:
+        assert backups.DATA_STATUS_FILE not in tar.getnames()
+    good = json.loads((live / backups.DATA_STATUS_FILE).read_text(encoding="utf-8"))
+    monkeypatch.setattr(backups, "FREE_MARGIN_MB", 10**15)
+    assert cli.backup_now(values) is None
+    failed = json.loads((live / backups.DATA_STATUS_FILE).read_text(encoding="utf-8"))
+    assert failed["state"] == "failed" and failed["last_ok_at"] == good["last_ok_at"]

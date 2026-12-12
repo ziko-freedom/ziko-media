@@ -1,0 +1,12 @@
+[Unit]
+Description=ZIKO Media - run the verified backup once a day
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=30min
+# A run missed while the server was off happens right after the next boot.
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

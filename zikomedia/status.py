@@ -114,10 +114,14 @@ def backup_summary(backup_dir: Path, *, now: float | None = None) -> dict[str, o
     return report
 
 
+DEFAULT_TIMER_UNIT = Path("/etc/systemd/system/ziko-media-backup.timer")
+
+
 def cmd_status(values: Mapping[str, str], data_dir: Path, *, as_json: bool = False,
-               backup_dir: Path = DEFAULT_BACKUP_DIR) -> int:
+               backup_dir: Path = DEFAULT_BACKUP_DIR, timer_unit: Path = DEFAULT_TIMER_UNIT) -> int:
     report = collect(values, data_dir)
     report["backups"] = backup_summary(backup_dir)
+    report["backups"]["timer_installed"] = timer_unit.is_file()  # type: ignore[index]
     if as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 1 if report.get("error") or _keys_broken(report) else 0
@@ -148,6 +152,8 @@ def cmd_status(values: Mapping[str, str], data_dir: Path, *, as_json: bool = Fal
     assert isinstance(backups, dict)
     print("Backups")
     print(f"  directory         {backups['dir']}")
+    print("  daily timer       " + ("installed" if backups.get("timer_installed") else
+                                  "NOT INSTALLED - run once: sudo bash /opt/ziko-media/install.sh --update"))
     if backups["state"] == "unreadable":
         print(f"  state             cannot read the directory ({backups.get('error')}); run with sudo")
     elif backups["state"] == "none":

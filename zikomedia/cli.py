@@ -857,7 +857,8 @@ def backup_now(values: dict[str, str], *, scheduled: bool = False) -> Path | Non
             try:
                 target = backups.create(data_dir(values), BACKUP_DIR, version=__version__)
             except backups.BackupError as exc:
-                backups.write_state(BACKUP_DIR, state="failed", stage="create", error=str(exc)[:300])
+                _publish(values, backups.write_state(BACKUP_DIR, state="failed", stage="create",
+                                                     error=str(exc)[:300]))
                 fail(f"backup failed: {exc}")
                 return None
             try:
@@ -867,20 +868,25 @@ def backup_now(values: dict[str, str], *, scheduled: bool = False) -> Path | Non
                 os.replace(target, bad)
                 with contextlib.suppress(FileNotFoundError):
                     os.replace(target.with_name(target.name + ".sha256"), bad.with_name(bad.name + ".sha256"))
-                backups.write_state(BACKUP_DIR, state="failed", stage="verify", archive=bad.name,
-                                    error=str(exc)[:300])
+                _publish(values, backups.write_state(BACKUP_DIR, state="failed", stage="verify",
+                                                     archive=bad.name, error=str(exc)[:300]))
                 fail(f"backup verification failed, kept as {bad.name}: {exc}")
                 return None
             removed = backups.rotate(BACKUP_DIR, BACKUP_KEEP)
-            backups.write_state(BACKUP_DIR, state="ok", archive=target.name, size=target.stat().st_size,
-                                verified=True, files=report["files"], rotated=len(removed),
-                                scheduled=scheduled)
+            _publish(values, backups.write_state(
+                BACKUP_DIR, state="ok", archive=target.name, size=target.stat().st_size, verified=True,
+                files=report["files"], rotated=len(removed), scheduled=scheduled))
             return target
     except backups.BackupLocked:
         if scheduled:
-            backups.write_state(BACKUP_DIR, state="skipped_locked")
+            _publish(values, backups.write_state(BACKUP_DIR, state="skipped_locked"))
         fail("another backup is already running; try again in a minute")
         return None
+
+
+def _publish(values: dict[str, str], state: dict[str, object]) -> None:
+    from zikomedia import backups
+    backups.publish_status(data_dir(values), state)
 
 
 def pre_update_backup(values: dict[str, str]) -> Path | None:

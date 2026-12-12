@@ -189,3 +189,18 @@ def test_the_suite_has_no_forced_exit() -> None:
     assert "os._exit(" not in conftest
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "timeout -k 15 300 python -m pytest" in ci
+
+
+def test_the_daily_backup_timer_is_shipped_installed_and_removed() -> None:
+    """1.6.5-c2: daily verified backup via systemd; catch-up after a reboot; removed again by a
+    rollback to code that has no `backup --scheduled`, and by uninstall."""
+    timer = (ROOT / "deploy" / "ziko-media-backup.timer").read_text(encoding="utf-8")
+    unit = (ROOT / "deploy" / "ziko-media-backup.service").read_text(encoding="utf-8")
+    assert "Persistent=true" in timer and "OnCalendar=" in timer and "WantedBy=timers.target" in timer
+    assert "ExecStart=/usr/local/bin/ziko-media backup --scheduled" in unit and "Type=oneshot" in unit
+    assert "ProtectSystem=strict" in unit and "ReadWritePaths=/var/backups/ziko-media /var/lib/ziko-media" in unit
+    install = (ROOT / "install.sh").read_text(encoding="utf-8")
+    assert install.count("sync_backup_timer") == 4  # definition + install + rollback + auto-rollback
+    assert "enable --quiet --now ziko-media-backup.timer" in install
+    uninstall = (ROOT / "scripts" / "uninstall.sh").read_text(encoding="utf-8")
+    assert "ziko-media-backup.timer" in uninstall

@@ -69,6 +69,7 @@ class FilesService:
         self.usernames: dict[int, str] = {}  # tenant_id -> bot username (for t.me delivery links)
         self._last_optimize: Any = None
         self._last_disk_alert: float | None = None  # None: never alerted
+        self._last_backup_alert: float | None = None
         self._runner: Any = None
         self._cleanup_task: asyncio.Task[None] | None = None
 
@@ -178,6 +179,7 @@ class FilesService:
             await self.store.optimize()
         await self.store.prune()
         await self._check_disk_alert()
+        await self._check_backup_alert()
         await self._notify_expiring_files()
         result = {"expired_blobs": len(expired), "removed_blobs": removed, "partial_uploads": leftovers,
                   "bot_api_cache_files": bot_api_swept}
@@ -208,6 +210,50 @@ class FilesService:
                     logger.warning("Disk-space admin alert failed", exc_info=True)
         else:
             self._last_disk_alert = None  # back above the threshold: the next dip alerts again
+
+    BACKUP_STALE_HOURS = 36  # daily timer + slack; older than this = stale (1.6.5-c2)
+    BACKUP_ALERT_COOLDOWN_SECONDS = 24 * 3600
+
+    async def _check_backup_alert(self) -> None:
+        """Alerts admins when the last backup failed or the last VERIFIED one is too old.
+        Reads <data dir>/backup-status.json, written by `ziko-media backup` (zikomedia/backups.py);
+        absent (no backup run since 1.6.5) = nothing to judge yet, no alert. Never raises."""
+        hook = self.hooks.notify_admins
+        if hook is None:
+            return
+        import json
+        try:
+            raw = await asyncio.to_thread(
+                (self.config.db_path.parent / "backup-status.json").read_text, encoding="utf-8")
+            status = json.loads(raw)
+        except (OSError, ValueError):
+            return
+        if not isinstance(status, dict):
+            return
+        problem = None
+        if status.get("state") == "failed":
+            problem = f"آخرین بکاپ ناموفق بود (مرحله: {status.get('stage') or '?'})."
+        else:
+            last_ok = status.get("last_ok_at")
+            try:
+                age = (datetime.now(UTC) - datetime.strptime(str(last_ok), "%Y-%m-%dT%H:%M:%SZ")
+                       .replace(tzinfo=UTC)).total_seconds() / 3600 if last_ok else None
+            except ValueError:
+                age = None
+            if age is None or age > self.BACKUP_STALE_HOURS:
+                problem = (f"آخرین بکاپ سالم {int(age)} ساعت پیش بوده است." if age is not None
+                           else "هنوز هیچ بکاپ سالمی ثبت نشده است.")
+        now = time.monotonic()
+        if problem is None:
+            self._last_backup_alert = None
+            return
+        if self._last_backup_alert is not None and now - self._last_backup_alert < self.BACKUP_ALERT_COOLDOWN_SECONDS:
+            return
+        self._last_backup_alert = now
+        try:
+            await hook(f"⚠️ {problem} روی سرور بررسی کنید: sudo ziko-media status")
+        except Exception:
+            logger.warning("Backup admin alert failed", exc_info=True)
 
     EXPIRY_WARNING_HOURS = 24  # how far ahead of a file's own expiry its owner gets pushed a warning
 

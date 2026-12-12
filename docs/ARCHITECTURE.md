@@ -199,7 +199,7 @@ rollback from 1.7.0 to 1.6.4 keeps everything readable:
 
 ## Backups (1.6.5-c, `zikomedia/backups.py`)
 
-`sudo ziko-media backup` (also the menu, the pre-update backup and, from 1.6.5-c2, the daily timer):
+`sudo ziko-media backup` (also the menu, the pre-update backup and the daily timer):
 
 1. one writer at a time (`flock` on `/var/backups/ziko-media/.lock`; a second run is refused);
 2. leftovers of a crashed run (`.*.partial`, `.staging-*`) are removed;
@@ -218,3 +218,12 @@ rollback from 1.7.0 to 1.6.4 keeps everything readable:
 `sudo ziko-media backup verify FILE [--json]` is read-only (exit 0 ok, 1 failed, 2 usage).
 The outcome of the last run is in `last-backup.json` and shown by `ziko-media status`.
 Still true until 1.7.0: every backup contains `bot-tokens.key` and `files-secret.key`.
+
+**Daily timer (1.6.5-c2):** `deploy/ziko-media-backup.timer` runs `ziko-media backup --scheduled`
+at 03:30 server time (+ up to 30 min), and after the next boot if that time was missed
+(`Persistent=true`). `install.sh` installs it when the code ships it and removes it on a rollback
+to code that does not. The outcome is also copied to `<data dir>/backup-status.json` (not archived);
+the service's cleanup loop alerts the admins (at most once per 24 h) when the last run failed or
+the last verified backup is older than 36 h. `ziko-media status` shows whether the timer exists.
+**Updating from 1.6.4:** `ziko-media update` runs the OLD installer, which does not know the timer;
+run `sudo bash /opt/ziko-media/install.sh --update` once afterwards (status says so).

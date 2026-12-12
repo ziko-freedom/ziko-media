@@ -31,6 +31,9 @@ from typing import Any
 MANIFEST_NAME = ".ziko-backup-manifest.json"
 MANIFEST_FORMAT = 1
 STATE_FILE = "last-backup.json"
+# Copy of the last outcome INSIDE the data dir, readable by the service user (the backup dir is
+# root-only), so the running service can alert admins about a failed or stale backup.
+DATA_STATUS_FILE = "backup-status.json"
 LOCK_FILE = ".lock"
 FREE_MARGIN_MB = 1024  # free space that must remain on the backup disk after the worst case
 CHUNK = 1024 * 1024
@@ -118,7 +121,7 @@ def _source_files(source: Path) -> Iterator[tuple[Path, str]]:
             arcname = str(rel_root / name) if rel_root != Path(".") else name
             if rel_root == Path(".") and (name.endswith(".sqlite3") or name.endswith(("-wal", "-shm"))):
                 continue  # taken as consistent snapshots instead
-            if name == MANIFEST_NAME:
+            if name == MANIFEST_NAME or (rel_root == Path(".") and name == DATA_STATUS_FILE):
                 continue
             yield path, arcname
 
@@ -353,15 +356,37 @@ def rotate(backup_dir: Path, keep: int) -> list[str]:
     return removed
 
 
-def write_state(backup_dir: Path, **state: Any) -> None:
-    """Records the outcome of the last run (no file names of users, no secrets)."""
+def write_state(backup_dir: Path, **state: Any) -> dict[str, Any]:
+    """Records the outcome of the last run (no file names of users, no secrets). Carries
+    ``last_ok_at`` (time of the last verified backup) forward across failed runs."""
     state.setdefault("at", datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    previous = read_state(backup_dir) or {}
+    state["last_ok_at"] = state["at"] if state.get("state") == "ok" else previous.get("last_ok_at")
     backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = backup_dir / STATE_FILE
     tmp = path.with_name(f".{path.name}.partial")
     tmp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
+    return state
+
+
+def publish_status(data_dir: Path, state: dict[str, Any]) -> None:
+    """Best effort: copies the outcome into the data dir for the running service (owned by the
+    data dir's owner, 0640). A failure here never fails the backup itself."""
+    keep = {k: state.get(k) for k in ("state", "at", "last_ok_at", "stage", "scheduled")}
+    path = data_dir / DATA_STATUS_FILE
+    tmp = path.with_name(f".{path.name}.partial")
+    try:
+        tmp.write_text(json.dumps(keep, sort_keys=True), encoding="utf-8")
+        os.chmod(tmp, 0o640)
+        st = data_dir.stat()
+        with contextlib.suppress(PermissionError):
+            os.chown(tmp, st.st_uid, st.st_gid)
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
 
 
 def read_state(backup_dir: Path) -> dict[str, Any] | None:

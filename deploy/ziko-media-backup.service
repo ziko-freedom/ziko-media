@@ -1,0 +1,23 @@
+[Unit]
+Description=ZIKO Media - daily verified backup (zikomedia/backups.py)
+After=ziko-media.service
+
+[Service]
+Type=oneshot
+# Root: the data dir is 0700 ziko-media and the backup dir is root-only. Writes are confined below.
+ExecStart=/usr/local/bin/ziko-media backup --scheduled
+Environment=PYTHONDONTWRITEBYTECODE=1
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=2h
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/backups/ziko-media /var/lib/ziko-media
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true

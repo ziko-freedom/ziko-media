@@ -118,6 +118,24 @@ ensure_db_fits_code() {
   c 33 "    restored the v$code_v snapshot; the newer database is kept at $keep"
 }
 
+# Daily verified backup (1.6.5-c2). Installed when the checked-out code ships the units, and
+# REMOVED when it does not (a rollback to <= 1.6.4, whose CLI has no `backup --scheduled`).
+sync_backup_timer() {
+  if [[ -f "$APP_DIR/deploy/ziko-media-backup.timer" ]]; then
+    install -d -m 700 /var/backups/ziko-media
+    install -m 644 "$APP_DIR/deploy/ziko-media-backup.service" /etc/systemd/system/ziko-media-backup.service
+    install -m 644 "$APP_DIR/deploy/ziko-media-backup.timer" /etc/systemd/system/ziko-media-backup.timer
+    systemctl daemon-reload
+    systemctl enable --quiet --now ziko-media-backup.timer
+    ok "daily backup timer enabled (systemctl list-timers ziko-media-backup.timer)"
+  elif [[ -f /etc/systemd/system/ziko-media-backup.timer ]]; then
+    systemctl disable --quiet --now ziko-media-backup.timer 2>/dev/null || true
+    rm -f /etc/systemd/system/ziko-media-backup.timer /etc/systemd/system/ziko-media-backup.service
+    systemctl daemon-reload
+    c 33 "    removed the daily backup timer (this code version does not support it)"
+  fi
+}
+
 if [[ "$ROLLBACK" -eq 1 ]]; then
   [[ -f "$PRE_UPDATE_COMMIT_FILE" ]] || die "no pre-update commit was recorded (run --update at least once first)"
   [[ -d "$APP_DIR/.git" ]] || die "$APP_DIR is not a git checkout; cannot roll back"
@@ -130,6 +148,7 @@ if [[ "$ROLLBACK" -eq 1 ]]; then
   "$APP_DIR/.venv/bin/python" -m pip install --disable-pip-version-check -q --upgrade -r "$APP_DIR/requirements.txt"
   ok "dependencies installed"
   ensure_db_fits_code
+  sync_backup_timer
   step "Service"
   systemctl restart "$SERVICE"
   sleep 4
@@ -258,6 +277,7 @@ ok "dependencies installed"
 
 step "Service"
 install -m 644 "$APP_DIR/deploy/ziko-media.service" /etc/systemd/system/ziko-media.service
+sync_backup_timer
 printf '#!/usr/bin/env bash\ncd %s && exec %s/.venv/bin/python -m zikomedia.cli "$@"\n' "$APP_DIR" "$APP_DIR" \
   >/usr/local/bin/ziko-media
 chmod 755 /usr/local/bin/ziko-media
@@ -278,6 +298,7 @@ elif [[ "$UPDATE" -eq 1 && -f "$PRE_UPDATE_COMMIT_FILE" ]]; then
   "$APP_DIR/.venv/bin/python" -m pip install --disable-pip-version-check -q --upgrade -r "$APP_DIR/requirements.txt"
   # The failed release may already have migrated the database before it crashed.
   ensure_db_fits_code
+  sync_backup_timer
   systemctl restart "$SERVICE"
   sleep 4
   if systemctl is-active --quiet "$SERVICE"; then
