@@ -217,7 +217,7 @@ def test_restore_keeps_the_data_directory_mode(tmp_path: Path, setup: tuple[Path
     """B-06: the restored directory was created by root with root's defaults; the service user
     could then lose access to its own data directory. Ownership needs root; the mode is checked."""
     live, _dir, values = setup
-    os.chmod(live, 0o750)
+    os.chmod(live, 0o750)  # noqa: S103 - deliberately not the 0o700 default, to prove restore keeps it
     archive = cli.backup_now(values)
     assert archive is not None
     cli.restore_backup_over_live_data(values, archive)
