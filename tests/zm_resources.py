@@ -9,7 +9,9 @@ Stage B (cleanup): after each test's own teardown, any connection that test left
 here, pass or fail. aiosqlite's worker thread is non-daemon (measured in CI), so an unclosed
 connection kept the interpreter alive forever -- B-05. Closing it in teardown makes cleanup
 deterministic without editing the 149 test bodies whose close() sits after their assertions.
-Nothing here fails a test yet (stage D will fail a PASSING test that leaks).
+Stage D: a test that PASSED but left a connection open is reported as an ERROR at teardown
+(pytest's normal "ERROR at teardown of ..."). A test that FAILED and left one open is only
+recorded: the leak is a consequence of its failure, which is already reported.
 """
 from __future__ import annotations
 
@@ -21,7 +23,7 @@ import pytest
 _LEAK: dict[str, Any] = {"enabled": False, "current": "<collection>", "conns": {}, "leaks": [],
                          "opened": 0, "closed": 0, "closed_by_cleanup": 0, "cleanup_failed": 0,
                          "untracked": 0, "errors": 0, "baseline_threads": set(), "outcome": {},
-                         "daemon": set()}
+                         "daemon": set(), "fail_teardown": {}}
 
 
 def _target(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
@@ -92,6 +94,13 @@ def pytest_runtest_setup(item: Any) -> Any:
 def pytest_runtest_makereport(item: Any, call: Any) -> Any:
     outcome = yield
     report = outcome.get_result()
+    if report.when == "teardown":
+        leaked = _LEAK["fail_teardown"].pop(item.nodeid, None)
+        if leaked and report.passed:
+            report.outcome = "failed"
+            report.longrepr = (f"B-05: this test passed but left {len(leaked)} aiosqlite connection(s) "
+                               "open (closed by the test plugin now). Close them in the test or a "
+                               "fixture. Opened at: " + "; ".join(leaked))
     if report.when == "call" or report.outcome != "passed":
         _LEAK["outcome"][item.nodeid] = report.outcome
 
@@ -120,6 +129,8 @@ def _sweep(only_test: str | None) -> None:
         if not entry["closed"]:
             cleaned = _force_close(entry["conn"])
             _LEAK["closed_by_cleanup" if cleaned else "cleanup_failed"] += 1
+            if only_test is not None and _LEAK["outcome"].get(entry["test"]) == "passed":
+                _LEAK["fail_teardown"].setdefault(entry["test"], []).append(f"{entry['target']} ({entry['site']})")
             _LEAK["leaks"].append({"test": entry["test"], "outcome": _LEAK["outcome"].get(entry["test"], "n/a"),
                                    "target": entry["target"], "site": entry["site"], "cleaned": cleaned})
         del _LEAK["conns"][key]
@@ -140,7 +151,7 @@ def pytest_terminal_summary(terminalreporter: Any, exitstatus: int, config: Any)
     import os
     import threading
     write = terminalreporter.write_line
-    terminalreporter.write_sep("=", "B-05 test resources (leaks are closed; nothing fails yet)")
+    terminalreporter.write_sep("=", "B-05 test resources (leaks closed; a passing test that leaks errors)")
     if not _LEAK["enabled"]:
         write("ZM-LEAK disabled: aiosqlite is not installed")
         return
