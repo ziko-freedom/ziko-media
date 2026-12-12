@@ -51,6 +51,10 @@ def pytest_sessionfinish(session: Any, exitstatus: int) -> None:
 def pytest_unconfigure(config: Any) -> None:
     import os
     import sys
+    # B-05 stage E (1.6.5): ZM_NO_FORCED_EXIT=1 lets pytest end normally, so the CI "shadow" job
+    # can prove the suite exits on its own. Kept until stage G; the default is unchanged.
+    if os.environ.get("ZM_NO_FORCED_EXIT") == "1":
+        return
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(_exit_status)
